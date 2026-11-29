@@ -191,7 +191,10 @@ async fn response(
 /// Metadata needed by the setup UI before asking for download approval.
 /// No network, no filesystem changes, available on every platform.
 /// Free bytes on the filesystem holding `path`. No shell, no package installs.
+/// `statfs` field widths differ across Unixes (u32 on macOS, i64 on Linux),
+/// so both conversions are fallible and lint allowances are intentional.
 #[cfg(unix)]
+#[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions)]
 fn disk_free(path: &Path) -> Result<u64, String> {
     use std::ffi::CString;
     use std::mem::MaybeUninit;
@@ -204,8 +207,13 @@ fn disk_free(path: &Path) -> Result<u64, String> {
     }
     // SAFETY: success initialized the struct.
     let info = unsafe { info.assume_init() };
-    info.f_bavail
-        .checked_mul(u64::from(info.f_bsize))
+    u64::try_from(info.f_bavail)
+        .ok()
+        .and_then(|available| {
+            u64::try_from(info.f_bsize)
+                .ok()
+                .and_then(|block| available.checked_mul(block))
+        })
         .ok_or_else(|| "disk_overflow".into())
 }
 
