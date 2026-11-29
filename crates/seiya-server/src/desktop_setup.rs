@@ -195,11 +195,12 @@ async fn page() -> Html<String> {
     let source = include_str!("../../../swarm-app/seiya/ui.html");
     let shell = source.split("<script>").next().unwrap();
     Html(format!(
-        "{shell}{}<script>{}\n{}\n{}\n{}\nseiyaMountUpdate(location.href);</script></html>",
+        "{shell}{}<script>{}\n{}\n{}\n{}\n{}\nseiyaMountUpdate(location.href);</script></html>",
         include_str!("desktop_setup.html"),
         standalone_navigation_script(),
         include_str!("desktop_setup_feedback.js"),
         include_str!("desktop_setup_navigation.js"),
+        include_str!("desktop_setup_images.js"),
         include_str!("update_ui.js")
     ))
 }
@@ -353,6 +354,58 @@ async fn cancel_model_download() -> Response {
     match crate::local_models::manager::cancel() {
         Ok(()) => Json(json!({"cancelled":true})).into_response(),
         Err(error) => failure(error),
+    }
+}
+/// Metadata for the image-model downloader. No network, no filesystem effect.
+async fn image_assets_info() -> Json<Value> {
+    match seiya_observe::image::download::info() {
+        Ok(value) => Json(value),
+        Err(code) => Json(json!({"error":code})),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageAssetsDownload {
+    directory: String,
+    approval: String,
+}
+/// Explicit, operator-approved download into an existing private directory.
+/// Never automatic; serialized with other operations and cancellable on quit.
+async fn image_assets_download(
+    State(s): State<Arc<Setup>>,
+    Json(v): Json<ImageAssetsDownload>,
+) -> Response {
+    const APPROVAL: &str = "image21-turbo-q4-three-assets-noncommercial-evaluation";
+    if v.approval != APPROVAL {
+        return failure("image_download_approval_required");
+    }
+    if !cfg!(target_os = "macos") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"image_download_unsupported"})),
+        )
+            .into_response();
+    }
+    if v.directory.is_empty() || v.directory.len() > 4096 || v.directory.contains('\0') {
+        return failure("image_directory_invalid");
+    }
+    let Ok(_permit) = s.operation.try_acquire() else {
+        return failure("operation_busy");
+    };
+    let mut shutdown = s.shutdown.subscribe();
+    if *shutdown.borrow() {
+        return failure("session_closed");
+    }
+    #[cfg(target_os = "macos")]
+    let result = tokio::select! {
+        value = seiya_observe::image::download::download_into(std::path::Path::new(&v.directory)) => value,
+        _ = shutdown.changed() => Err("cancelled".into()),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let result: Result<(), String> = Err("image_download_unsupported".into());
+    match result {
+        Ok(()) => Json(json!({"downloaded":true})).into_response(),
+        Err(e) => failure(e),
     }
 }
 #[derive(Deserialize)]
@@ -620,6 +673,8 @@ fn application_at_with_key(
         .route("/api/models/progress", get(model_progress))
         .route("/api/models/cancel", post(cancel_model_download))
         .route("/api/models/delete", post(delete_model))
+        .route("/api/image-assets/info", get(image_assets_info))
+        .route("/api/image-assets/download", post(image_assets_download))
         .route("/api/pick", post(pick))
         .route("/api/review", post(review))
         .route("/api/confirm", post(confirm))

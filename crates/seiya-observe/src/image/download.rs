@@ -188,21 +188,40 @@ async fn response(
     Err("download_redirect_limit".into())
 }
 
-/// Explicitly called by the operator CLI only; tests never contact the network.
-#[cfg(target_os = "macos")]
-pub async fn download(root: &Path) -> Result<(), String> {
-    use super::native;
+/// Metadata needed by the setup UI before asking for download approval.
+/// No network, no filesystem changes, available on every platform.
+pub fn info() -> Result<serde_json::Value, String> {
     let s = Selection::selected().map_err(str::to_string)?;
-    native::require_private_new(root)?;
-    if native::disk_free(root.parent().ok_or("download_parent")?)?
-        < s.total_asset_bytes + s.download_reserve_bytes
-    {
-        return Err("download_disk_reserve".into());
-    }
-    std::fs::create_dir(root).map_err(|_| "download_directory")?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))
-        .map_err(|_| "download_mode")?;
+    let assets: Vec<serde_json::Value> = s
+        .assets
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "repository": a.repository,
+                "revision": a.revision,
+                "file": a.file,
+                "local_name": a.local_name,
+                "bytes": a.bytes,
+                "sha256": a.sha256,
+                "license": a.license,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "model": "Qwen-Image-2.1-Turbo / Unsloth Q4_K_M",
+        "purpose": "local-noncommercial-evaluation",
+        "version": s.version,
+        "total_asset_bytes": s.total_asset_bytes,
+        "download_reserve_bytes": s.download_reserve_bytes,
+        "assets": assets,
+    }))
+}
+
+/// Shared bounded transfer: `*.part`, stream+hash, readback verify, no-clobber publish.
+/// Never called from tests; tests exercise `copy_body` with synthetic readers.
+#[cfg(target_os = "macos")]
+async fn transfer(root: &Path, s: &Selection, disk_root: &Path) -> Result<(), String> {
+    use super::native;
     let mut remaining = s.total_asset_bytes;
     for a in &s.assets {
         let part = root.join(format!("{}.part", a.local_name));
@@ -220,7 +239,7 @@ pub async fn download(root: &Path) -> Result<(), String> {
                 .await
                 .map_err(|_| "download_connect_deadline")??;
             copy_body(&mut stream, &mut output, a, |count| {
-                if native::disk_free(root)? < remaining - count + s.download_reserve_bytes {
+                if native::disk_free(disk_root)? < remaining - count + s.download_reserve_bytes {
                     return Err("download_disk_reserve".into());
                 }
                 Ok(())
@@ -236,6 +255,50 @@ pub async fn download(root: &Path) -> Result<(), String> {
         remaining -= a.bytes;
     }
     Ok(())
+}
+
+/// Explicitly called by the operator CLI only; tests never contact the network.
+#[cfg(target_os = "macos")]
+pub async fn download(root: &Path) -> Result<(), String> {
+    use super::native;
+    let s = Selection::selected().map_err(str::to_string)?;
+    native::require_private_new(root)?;
+    if native::disk_free(root.parent().ok_or("download_parent")?)?
+        < s.total_asset_bytes + s.download_reserve_bytes
+    {
+        return Err("download_disk_reserve".into());
+    }
+    std::fs::create_dir(root).map_err(|_| "download_directory")?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))
+        .map_err(|_| "download_mode")?;
+    transfer(root, &s, root).await
+}
+
+/// Download into an existing private directory chosen in setup (permanent,
+/// outside iCloud/temp). Validates ownership shape before any network call.
+#[cfg(target_os = "macos")]
+pub async fn download_into(root: &Path) -> Result<(), String> {
+    use super::native;
+    use std::os::unix::fs::PermissionsExt;
+    let s = Selection::selected().map_err(str::to_string)?;
+    if !root.is_absolute() || root.is_symlink() {
+        return Err("download_directory_policy".into());
+    }
+    let canonical = root
+        .canonicalize()
+        .map_err(|_| "download_directory_missing")?;
+    if canonical != root {
+        return Err("download_directory_policy".into());
+    }
+    let meta = std::fs::symlink_metadata(root).map_err(|_| "download_directory_missing")?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err("download_directory_private_required".into());
+    }
+    if native::disk_free(root)? < s.total_asset_bytes + s.download_reserve_bytes {
+        return Err("download_disk_reserve".into());
+    }
+    transfer(root, &s, root).await
 }
 
 #[cfg(test)]
@@ -313,5 +376,44 @@ mod tests {
                 .is_err()
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn info_exposes_selection_without_network_or_effects() {
+        let value = info().unwrap();
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["total_asset_bytes"], 10_023_773_264u64);
+        assert_eq!(value["assets"].as_array().unwrap().len(), 3);
+        assert_eq!(value["assets"][0]["local_name"], "diffusion-q4.gguf");
+        assert!(value["assets"][0]["sha256"].as_str().unwrap().len() == 64);
+    }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn download_into_rejects_bad_directories_before_network() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("seiya-into-fixture-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&base).unwrap();
+        let missing = base.join("absent");
+        assert_eq!(
+            download_into(&missing).await.unwrap_err(),
+            "download_directory_missing"
+        );
+        let open = base.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            download_into(&open).await.unwrap_err(),
+            "download_directory_private_required"
+        );
+        // A relative path is rejected before any filesystem or network effect.
+        assert_eq!(
+            download_into(std::path::Path::new("relative/path"))
+                .await
+                .unwrap_err(),
+            "download_directory_policy"
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -25,7 +25,10 @@ en macOS con mensajes, motores HTTP y PNG sintéticos; no con modelos reales.
 
 Al abrir/guardar/iniciar no hay inferencia. Encontrar Ollama tampoco prueba que
 su API soporte imagen. La ruta nativa Qwen/MLX pinned tiene ahora un opt-in
-chat_images separado: ver [residencia nativa](RESIDENCIA_NATIVA.md). Perfiles
+chat_images separado: ver [residencia nativa](RESIDENCIA_NATIVA.md). El
+`sd-cli` y los tres assets se preparan por separado mediante la
+[descarga integrada](DESCARGA_IMAGENES.md), con aprobación explícita; los
+modelos no están en Ollama. Perfiles
 anteriores continúan manuales hasta revisar; no se convierte cualquier peso en
 compatible ni se amplía el presupuesto3584bytes.
 

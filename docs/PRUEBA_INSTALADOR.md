@@ -70,7 +70,8 @@ En builds anteriores el mensaje estaba al inicio del panel desplazable: subir
 hasta arriba permite leer el error que quedó fuera de la vista.
 
 Si se ha seleccionado imagen pero sd-cli/assets están vacíos, completar esas rutas
-o pulsar «Desactivar imágenes en este borrador» para preparar solo texto. En builds
+mediante la [descarga integrada](DESCARGA_IMAGENES.md) o pulsar «Desactivar imágenes
+en este borrador» para preparar solo texto. En builds
 anteriores, vaciar manualmente Pipeline de imágenes. Esa acción no guarda ni inicia
 nada: aún hay que revisar y confirmar un motor/almacén de texto válido. Nunca
 interpretar «Guardar asignaciones en este navegador» como activar los modelos.

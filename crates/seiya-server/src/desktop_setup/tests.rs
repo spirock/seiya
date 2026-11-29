@@ -1108,3 +1108,102 @@ async fn stop_cancels_startup_without_waiting_for_operation_lock_and_uncertainty
         }
     }
 }
+
+#[tokio::test]
+async fn image_assets_info_is_metadata_only() {
+    let (tx, _) = watch::channel(false);
+    let (app, link, _) = application_at(
+        Setup::new(Arc::new(Unsupported), tx),
+        "127.0.0.1:8015".parse().unwrap(),
+    );
+    let entry = call(
+        &app,
+        reqwest::Url::parse(&link).unwrap().path(),
+        "",
+        "",
+        None,
+    )
+    .await;
+    let cookie = entry.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let prefix = entry.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let response = call(
+        &app,
+        &format!("{prefix}api/image-assets/info"),
+        &cookie,
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let body = json_body(response).await;
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["assets"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn image_download_requires_explicit_approval_and_never_starts_automatically() {
+    let (tx, _) = watch::channel(false);
+    let (app, link, _) = application_at(
+        Setup::new(Arc::new(Unsupported), tx),
+        "127.0.0.1:8015".parse().unwrap(),
+    );
+    let entry = call(
+        &app,
+        reqwest::Url::parse(&link).unwrap().path(),
+        "",
+        "",
+        None,
+    )
+    .await;
+    let cookie = entry.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let prefix = entry.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    for approval in [
+        "",
+        "yes",
+        "image21-turbo-q4-three-assets-noncommercial-evaluation ",
+    ] {
+        let response = call(
+            &app,
+            &format!("{prefix}api/image-assets/download"),
+            &cookie,
+            "http://127.0.0.1:8015",
+            Some(json!({"directory":"/tmp/nowhere", "approval":approval})),
+        )
+        .await;
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            json_body(response).await["error"],
+            "image_download_approval_required"
+        );
+    }
+    // A relative directory is rejected by validation before any network call.
+    let response = call(
+        &app,
+        &format!("{prefix}api/image-assets/download"),
+        &cookie,
+        "",
+        Some(json!({"directory":"relative/path","approval":"image21-turbo-q4-three-assets-noncommercial-evaluation"})),
+    )
+    .await;
+    assert_eq!(response.status(), 409);
+    let body = json_body(response).await;
+    assert_eq!(body["error"], "download_directory_policy");
+}
