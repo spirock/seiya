@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = '0.1.0'
-RUST_VERSION = '0.1.1'
+RUST_VERSION = '0.1.2'
 ICON_SIZES = (16, 24, 32, 48, 64, 128, 256, 512, 1024)
 
 

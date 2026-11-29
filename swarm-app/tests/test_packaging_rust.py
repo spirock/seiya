@@ -240,7 +240,7 @@ class RustPackagingTests(unittest.TestCase):
             result = subprocess.run(command + ['--bin-dir', str(source), '--arch', 'amd64', '--libc-min', '2.39'], capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             sums = (out / 'SHA256SUMS').read_text()
-            self.assertIn('seiya-rust-experimental_0.1.1_amd64.deb', sums)
+            self.assertIn('seiya-rust-experimental_0.1.2_amd64.deb', sums)
             self.assertNotIn('old.pkg', sums)
             self.assertEqual((out / 'old.pkg').read_bytes(), b'untouched')
 
