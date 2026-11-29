@@ -12,13 +12,13 @@ Repositorio público: [spirock/seiya](https://github.com/spirock/seiya).
 ## Descargas
 
 <!-- seiya-downloads:start -->
-**Último build verificado:** [`ef3ee5e`](https://github.com/spirock/seiya/actions/runs/44889974520).
+**Último build verificado:** [`5b5f703`](https://github.com/spirock/seiya/actions/runs/46298096130).
 
 | Sistema | Descarga |
 |---|---|
-| Windows x64 | [Instalador .exe](https://github.com/spirock/seiya/actions/runs/44889974520/artifacts/14701298253) · [ZIP portable](https://github.com/spirock/seiya/actions/runs/44889974520/artifacts/14700814097) |
-| macOS Apple Silicon | [DMG · arrastrar a Aplicaciones](https://github.com/spirock/seiya/actions/runs/44889974520/artifacts/14701392922) · [PKG opcional](https://github.com/spirock/seiya/actions/runs/44889974520/artifacts/14700858937) |
-| Linux x64 | [.deb](https://github.com/spirock/seiya/actions/runs/44889974520/artifacts/14700918479) |
+| Windows x64 | [Instalador .exe](https://github.com/spirock/seiya/actions/runs/46298096130/artifacts/15325226188) · [ZIP portable](https://github.com/spirock/seiya/actions/runs/46298096130/artifacts/15324802462) |
+| macOS Apple Silicon | [DMG · arrastrar a Aplicaciones](https://github.com/spirock/seiya/actions/runs/46298096130/artifacts/15325385291) · [PKG opcional](https://github.com/spirock/seiya/actions/runs/46298096130/artifacts/15324643013) |
+| Linux x64 | [.deb](https://github.com/spirock/seiya/actions/runs/46298096130/artifacts/15324966242) |
 <!-- seiya-downloads:end -->
 
 Actions actualiza este bloque al completar correctamente un nuevo build de `main`.

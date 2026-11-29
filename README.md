@@ -19,13 +19,13 @@ stays HTML/CSS/JavaScript. **Pegassus** is the public model identity
 ## Downloads
 
 <!-- seiya-downloads:start -->
-**Latest verified build:** [`ef3ee5e`](https://github.com/spirock/seiya/actions/runs/44889974520).
+**Latest verified build:** [`5b5f703`](https://github.com/spirock/seiya/actions/runs/46298096130).
 
 | Platform | Download |
 |---|---|
-| Windows x64 | [.exe installer](https://github.com/spirock/seiya/actions/runs/44889974520/artifacts/14701298253) · [Portable ZIP](https://github.com/spirock/seiya/actions/runs/44889974520/artifacts/14700814097) |
-| macOS Apple Silicon | [DMG · drag to Applications](https://github.com/spirock/seiya/actions/runs/44889974520/artifacts/14701392922) · [Optional PKG](https://github.com/spirock/seiya/actions/runs/44889974520/artifacts/14700858937) |
-| Linux x64 | [.deb](https://github.com/spirock/seiya/actions/runs/44889974520/artifacts/14700918479) |
+| Windows x64 | [.exe installer](https://github.com/spirock/seiya/actions/runs/46298096130/artifacts/15325226188) · [Portable ZIP](https://github.com/spirock/seiya/actions/runs/46298096130/artifacts/15324802462) |
+| macOS Apple Silicon | [DMG · drag to Applications](https://github.com/spirock/seiya/actions/runs/46298096130/artifacts/15325385291) · [Optional PKG](https://github.com/spirock/seiya/actions/runs/46298096130/artifacts/15324643013) |
+| Linux x64 | [.deb](https://github.com/spirock/seiya/actions/runs/46298096130/artifacts/15324966242) |
 <!-- seiya-downloads:end -->
 
 GitHub Actions updates both language versions after the complete build succeeds.
