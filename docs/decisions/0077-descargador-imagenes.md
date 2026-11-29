@@ -23,11 +23,12 @@ temporales, integrada en la configuración de Seiya como el gestor de LLM.
    aprobación literal explícita y una carpeta privada ya existente; no se
    inicia al abrir la aplicación ni al guardar la configuración.
 2. **Directorio permanente elegido por el usuario.** Se añade
-   `download_into(dir)` que valida: ruta absoluta, directorio existente sin
-   symlink, dentro de la carpeta de assets configurada, permisos privados
-   (sin bits de grupo/otros), y margen de disco. Escribe `*.part`, verifica
-   tamaño y SHA256, y publica con `hard_link` sin sobrescribir. Se conserva
-   el `download()` original del comando operador para compatibilidad.
+   `download_into(dir)`, disponible en las tres plataformas, que valida: ruta
+   absoluta, directorio existente sin symlink, permisos privados en Unix
+   (sin bits de grupo/otros) y margen de disco (`statfs`/`GetDiskFreeSpaceExW`).
+   Escribe `*.part`, verifica tamaño y SHA256, y publica con `hard_link` sin
+   sobrescribir. Se conserva el `download()` original del comando operador
+   para compatibilidad. La inferencia con `sd-cli` sigue siendo solo macOS.
 3. **Adopción del motor reconstruido.** El `sd-cli` recompilado desde
    sd.cpp `32d516c` / ggml `d803c238` tiene un SHA256 distinto al anclado.
    Se actualizan los pines de `runner.rs` y `job.rs` al nuevo hash y se

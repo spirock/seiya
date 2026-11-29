@@ -358,7 +358,7 @@ async fn cancel_model_download() -> Response {
 }
 /// Metadata for the image-model downloader. No network, no filesystem effect.
 async fn image_assets_info() -> Json<Value> {
-    match seiya_observe::image::download::info() {
+    match seiya_observe::image::assets::info() {
         Ok(value) => Json(value),
         Err(code) => Json(json!({"error":code})),
     }
@@ -379,13 +379,6 @@ async fn image_assets_download(
     if v.approval != APPROVAL {
         return failure("image_download_approval_required");
     }
-    if !cfg!(target_os = "macos") {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"image_download_unsupported"})),
-        )
-            .into_response();
-    }
     if v.directory.is_empty() || v.directory.len() > 4096 || v.directory.contains('\0') {
         return failure("image_directory_invalid");
     }
@@ -396,13 +389,10 @@ async fn image_assets_download(
     if *shutdown.borrow() {
         return failure("session_closed");
     }
-    #[cfg(target_os = "macos")]
     let result = tokio::select! {
         value = seiya_observe::image::download::download_into(std::path::Path::new(&v.directory)) => value,
         _ = shutdown.changed() => Err("cancelled".into()),
     };
-    #[cfg(not(target_os = "macos"))]
-    let result: Result<(), String> = Err("image_download_unsupported".into());
     match result {
         Ok(()) => Json(json!({"downloaded":true})).into_response(),
         Err(e) => failure(e),

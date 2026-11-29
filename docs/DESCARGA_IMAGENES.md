@@ -1,8 +1,12 @@
-# Descarga e instalación local del pipeline de imágenes · macOS
+# Descarga e instalación local del pipeline de imágenes
 
 **Estado:** implementado y verificado con fixtures; **sin descarga real ni
 generación de imagen probada**. No publicado. Decisión
 [0077](decisions/0077-descargador-imagenes.md).
+
+La **descarga y verificación funcionan en macOS, Windows y Linux**. El backend
+de inferencia con `sd-cli`/Metal sigue disponible solo en macOS: en Windows y
+Linux se pueden preparar los assets, pero no generar imágenes con este motor.
 
 Los modelos de imagen **no están disponibles en Ollama**. El pipeline
 `qwen-image-2.1-turbo-q4` necesita un ejecutable `sd-cli` compatible y tres
@@ -46,9 +50,10 @@ pin anterior y necesita una compilación nueva para aceptarlo.
 
 La descarga es **explícita**: abrir la configuración no transfiere nada.
 
-1. Crear una carpeta **permanente y privada**, fuera de iCloud y de `/var/folders`.
-   Debe existir antes de descargar y tener permisos `700` (sin bits de grupo u
-   otros). Seiya no corrige permisos automáticamente.
+1. Crear una carpeta **permanente**, fuera de sincronización y de temporales.
+   Debe existir antes de descargar. En macOS/Linux debe ser privada (`700`, sin
+   bits de grupo u otros); en Windows se comprueba que no es un enlace. Seiya no
+   corrige permisos automáticamente.
 2. En Configuración → *Ejecutable sd-cli verificado*, seleccionar el binario de
    la sección 1; en *Carpeta de los tres assets de imagen*, seleccionar la
    carpeta creada.

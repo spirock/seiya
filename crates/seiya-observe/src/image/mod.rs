@@ -4,7 +4,6 @@ pub mod artifact;
 pub mod assets;
 #[cfg(unix)]
 pub mod coordination;
-#[cfg(target_os = "macos")]
 pub mod download;
 #[cfg(target_os = "macos")]
 pub mod job;

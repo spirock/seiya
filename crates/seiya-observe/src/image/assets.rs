@@ -84,6 +84,34 @@ impl Selection {
     }
 }
 
+/// Metadata for the setup UI. No network or filesystem effects; all platforms.
+pub fn info() -> Result<serde_json::Value, String> {
+    let s = Selection::selected().map_err(str::to_string)?;
+    let assets: Vec<serde_json::Value> = s
+        .assets
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "repository": a.repository,
+                "revision": a.revision,
+                "file": a.file,
+                "local_name": a.local_name,
+                "bytes": a.bytes,
+                "sha256": a.sha256,
+                "license": a.license,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "model": "Qwen-Image-2.1-Turbo / Unsloth Q4_K_M",
+        "purpose": "local-noncommercial-evaluation",
+        "version": s.version,
+        "total_asset_bytes": s.total_asset_bytes,
+        "download_reserve_bytes": s.download_reserve_bytes,
+        "assets": assets,
+    }))
+}
+
 pub fn hash_reader(mut reader: impl Read, cap: u64) -> Result<(u64, String), String> {
     let mut hasher = Sha256::new();
     let mut count = 0u64;

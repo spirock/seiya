@@ -190,38 +190,58 @@ async fn response(
 
 /// Metadata needed by the setup UI before asking for download approval.
 /// No network, no filesystem changes, available on every platform.
-pub fn info() -> Result<serde_json::Value, String> {
-    let s = Selection::selected().map_err(str::to_string)?;
-    let assets: Vec<serde_json::Value> = s
-        .assets
-        .iter()
-        .map(|a| {
-            serde_json::json!({
-                "repository": a.repository,
-                "revision": a.revision,
-                "file": a.file,
-                "local_name": a.local_name,
-                "bytes": a.bytes,
-                "sha256": a.sha256,
-                "license": a.license,
-            })
-        })
-        .collect();
-    Ok(serde_json::json!({
-        "model": "Qwen-Image-2.1-Turbo / Unsloth Q4_K_M",
-        "purpose": "local-noncommercial-evaluation",
-        "version": s.version,
-        "total_asset_bytes": s.total_asset_bytes,
-        "download_reserve_bytes": s.download_reserve_bytes,
-        "assets": assets,
-    }))
+/// Free bytes on the filesystem holding `path`. No shell, no package installs.
+#[cfg(unix)]
+fn disk_free(path: &Path) -> Result<u64, String> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| "disk_path")?;
+    let mut info: MaybeUninit<libc::statfs> = MaybeUninit::zeroed();
+    // SAFETY: exact-size writable struct and NUL-terminated path.
+    if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+        return Err("disk_observation".into());
+    }
+    // SAFETY: success initialized the struct.
+    let info = unsafe { info.assume_init() };
+    info.f_bavail
+        .checked_mul(u64::from(info.f_bsize))
+        .ok_or_else(|| "disk_overflow".into())
+}
+
+#[cfg(windows)]
+fn disk_free(path: &Path) -> Result<u64, String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        #[link_name = "GetDiskFreeSpaceExW"]
+        fn free_space(
+            directory: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0u64;
+    // SAFETY: NUL-terminated UTF-16 path and valid out-pointers; null optional.
+    let ok = unsafe {
+        free_space(
+            wide.as_ptr(),
+            &mut available as *mut u64,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err("disk_observation".into());
+    }
+    Ok(available)
 }
 
 /// Shared bounded transfer: `*.part`, stream+hash, readback verify, no-clobber publish.
 /// Never called from tests; tests exercise `copy_body` with synthetic readers.
-#[cfg(target_os = "macos")]
 async fn transfer(root: &Path, s: &Selection, disk_root: &Path) -> Result<(), String> {
-    use super::native;
     let mut remaining = s.total_asset_bytes;
     for a in &s.assets {
         let part = root.join(format!("{}.part", a.local_name));
@@ -239,7 +259,7 @@ async fn transfer(root: &Path, s: &Selection, disk_root: &Path) -> Result<(), St
                 .await
                 .map_err(|_| "download_connect_deadline")??;
             copy_body(&mut stream, &mut output, a, |count| {
-                if native::disk_free(disk_root)? < remaining - count + s.download_reserve_bytes {
+                if disk_free(disk_root)? < remaining - count + s.download_reserve_bytes {
                     return Err("download_disk_reserve".into());
                 }
                 Ok(())
@@ -263,7 +283,7 @@ pub async fn download(root: &Path) -> Result<(), String> {
     use super::native;
     let s = Selection::selected().map_err(str::to_string)?;
     native::require_private_new(root)?;
-    if native::disk_free(root.parent().ok_or("download_parent")?)?
+    if disk_free(root.parent().ok_or("download_parent")?)?
         < s.total_asset_bytes + s.download_reserve_bytes
     {
         return Err("download_disk_reserve".into());
@@ -276,11 +296,8 @@ pub async fn download(root: &Path) -> Result<(), String> {
 }
 
 /// Download into an existing private directory chosen in setup (permanent,
-/// outside iCloud/temp). Validates ownership shape before any network call.
-#[cfg(target_os = "macos")]
+/// outside iCloud/temp on macOS). Validates the directory before any network call.
 pub async fn download_into(root: &Path) -> Result<(), String> {
-    use super::native;
-    use std::os::unix::fs::PermissionsExt;
     let s = Selection::selected().map_err(str::to_string)?;
     if !root.is_absolute() || root.is_symlink() {
         return Err("download_directory_policy".into());
@@ -292,10 +309,17 @@ pub async fn download_into(root: &Path) -> Result<(), String> {
         return Err("download_directory_policy".into());
     }
     let meta = std::fs::symlink_metadata(root).map_err(|_| "download_directory_missing")?;
-    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+    if !meta.is_dir() {
         return Err("download_directory_private_required".into());
     }
-    if native::disk_free(root)? < s.total_asset_bytes + s.download_reserve_bytes {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("download_directory_private_required".into());
+        }
+    }
+    if disk_free(root)? < s.total_asset_bytes + s.download_reserve_bytes {
         return Err("download_disk_reserve".into());
     }
     transfer(root, &s, root).await
@@ -379,17 +403,15 @@ mod tests {
     }
     #[test]
     fn info_exposes_selection_without_network_or_effects() {
-        let value = info().unwrap();
+        let value = assets::info().unwrap();
         assert_eq!(value["version"], 1);
         assert_eq!(value["total_asset_bytes"], 10_023_773_264u64);
         assert_eq!(value["assets"].as_array().unwrap().len(), 3);
         assert_eq!(value["assets"][0]["local_name"], "diffusion-q4.gguf");
         assert!(value["assets"][0]["sha256"].as_str().unwrap().len() == 64);
     }
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn download_into_rejects_bad_directories_before_network() {
-        use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir()
             .canonicalize()
             .unwrap()
@@ -400,13 +422,17 @@ mod tests {
             download_into(&missing).await.unwrap_err(),
             "download_directory_missing"
         );
-        let open = base.join("open");
-        std::fs::create_dir(&open).unwrap();
-        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            download_into(&open).await.unwrap_err(),
-            "download_directory_private_required"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let open = base.join("open");
+            std::fs::create_dir(&open).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                download_into(&open).await.unwrap_err(),
+                "download_directory_private_required"
+            );
+        }
         // A relative path is rejected before any filesystem or network effect.
         assert_eq!(
             download_into(std::path::Path::new("relative/path"))
