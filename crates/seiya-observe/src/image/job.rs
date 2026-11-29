@@ -313,7 +313,7 @@ fn prepare(
             .map_err(|_| Failure::Blocked)?;
     let bytes = read(&binary, 100 * 1024 * 1024)?;
     let hash = format!("{:x}", Sha256::digest(bytes));
-    if hash != "171c1d1f00abac1447f526715899dd59b93c70662cad7a7c8b973a1d4647576d"
+    if hash != "1278350cb9cab953222a6dee539e85dddbac406714b1dfd16f205a5d4f6806a2"
         || provenance["binary_sha256"] != hash
         || provenance["exit_code"] != 0
     {

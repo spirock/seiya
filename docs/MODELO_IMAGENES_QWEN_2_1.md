@@ -6,9 +6,11 @@ privado sd.cpp/Metal compilado y una imagen512×512 generada/validada en167,335s
 con supervisor Rust/macOS. Hubo presión crítica y swap alto; no admitir el par
 LLM por este ensayo. Sin API de imágenes web. Estado/evidencia y límites en
 [hoja de ruta pública](../ROADMAP.md) y
-[operación](IMAGEN_LOCAL_EXPERIMENTAL.md). Las secciones siguientes conservan la
-revisión histórica **anterior** a esa selección y pruebas; no describen el estado
-actual de la variante elegida.
+[operación](IMAGEN_LOCAL_EXPERIMENTAL.md). Los archivos y el runtime temporales
+desaparecieron después de ese ensayo; el estado actual del motor reconstruido y
+del descargador integrado está en [descarga de imágenes](DESCARGA_IMAGENES.md).
+Las secciones siguientes conservan la revisión histórica **anterior** a esa
+selección y pruebas; no describen el estado actual de la variante elegida.
 
 2026-11-11. La evaluación previa al broker de trabajos solo
 leyó fuentes públicas/metadatos y espacio de disco: **sin descargar pesos,

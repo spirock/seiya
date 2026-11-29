@@ -1,7 +1,7 @@
 # Probar el instalador experimental
 
 Los enlaces verificados están en el bloque Descargas del README del repositorio.
-Cada conjunto identifica run y commit. Los nombres siguen usando versión0.1.0;
+Cada conjunto identifica run y commit. Comprueba la versión de cada paquete;
 para distinguir builds comparar el commit en BUILD-INFO.json y SHA256SUMS, no
 solo el nombre del archivo. Los artefactos Actions pueden exigir sesión GitHub.
 
@@ -70,7 +70,8 @@ En builds anteriores el mensaje estaba al inicio del panel desplazable: subir
 hasta arriba permite leer el error que quedó fuera de la vista.
 
 Si se ha seleccionado imagen pero sd-cli/assets están vacíos, completar esas rutas
-o pulsar «Desactivar imágenes en este borrador» para preparar solo texto. En builds
+mediante la [descarga integrada](DESCARGA_IMAGENES.md) o pulsar «Desactivar imágenes
+en este borrador» para preparar solo texto. En builds
 anteriores, vaciar manualmente Pipeline de imágenes. Esa acción no guarda ni inicia
 nada: aún hay que revisar y confirmar un motor/almacén de texto válido. Nunca
 interpretar «Guardar asignaciones en este navegador» como activar los modelos.

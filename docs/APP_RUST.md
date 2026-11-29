@@ -68,7 +68,9 @@ y hasta16 trabajadores únicos. El adaptador macOS solo ejecuta hoy Gemma
 `qwen-image-2.1-turbo-q4`. Otros IDs/pools se conservan pero su activación está
 bloqueada; no hay fallback ni carga simultánea implícita. Elegir un ID no descarga
 pesos ni valida tokenizador/tools/runtime. Imágenes requieren sd-cli y los tres
-assets exactos del ensayo, no solo el denoiser. Guardas/pins/inventario11434 y
+assets exactos del ensayo, no solo el denoiser; ver
+[descarga e instalación local](DESCARGA_IMAGENES.md) para la ruta permanente,
+el motor fijado y el consentimiento de descarga. Guardas/pins/inventario11434 y
 lease/cuarentena anteriores permanecen; iniciar puede fallar por ellas.
 
 **Windows/Linux:** comparten el shell/asistente web con `--launch`, no el backend

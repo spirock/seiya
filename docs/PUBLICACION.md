@@ -39,6 +39,8 @@ GitHub, referencias de ejecuciones antiguas, forks o cachés externas.
 Los paquetes no incluyen pesos, motores de inferencia o credenciales. Builds e
 inspección no instalan, abren la app, inician modelos, cambian permisos o reinician
 servicios. La selección de capacidades depende de la plataforma y del build.
+La preparación de imágenes es aparte y explícita:
+[descarga e instalación local](DESCARGA_IMAGENES.md).
 
 ## Enlaces de descarga en README
 
