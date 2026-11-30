@@ -185,8 +185,10 @@ pub(crate) fn installed(id: &str) -> Option<bool> {
 }
 
 /// Indica si el gestor local de Ollama está disponible en esta plataforma.
+/// macOS usa el mismo `ollama serve` con puerto y almacén privados propios,
+/// aislado del servicio compartido en 11434; no adopta ni cierra ese servicio.
 pub(crate) fn supported() -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
 /// Valida identificadores antes de enviarlos a la API local de Ollama.

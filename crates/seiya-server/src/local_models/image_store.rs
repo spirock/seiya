@@ -88,6 +88,24 @@ fn hash_file(path: &Path, limit: u64) -> Result<(u64, String), String> {
     Ok((total, format!("{:x}", digest.finalize())))
 }
 
+/// Fast, bounded readiness check for UI status: names, regular files, sizes.
+/// Does not hash large files and does not mutate anything.
+pub(crate) fn presence(dir: &Path) -> Result<bool, String> {
+    if !dir.is_absolute() || dir.is_symlink() || !dir.is_dir() {
+        return Err("image_assets_directory_invalid".into());
+    }
+    let mut ready = true;
+    for a in selected()? {
+        match fs::symlink_metadata(dir.join(&a.local_name)) {
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.len() == a.bytes => {}
+            Ok(_) => ready = false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ready = false,
+            Err(_) => return Err("image_asset_metadata".into()),
+        }
+    }
+    Ok(ready)
+}
+
 /// Verify a directory in place; import copies only after a full match.
 pub(crate) fn verify_in_place(dir: &Path) -> Result<bool, String> {
     if !dir.is_absolute() || dir.is_symlink() || !dir.is_dir() {

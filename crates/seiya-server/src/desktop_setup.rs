@@ -431,8 +431,10 @@ async fn image_assets_import(Json(v): Json<ImageAssetsImport>) -> Response {
 }
 /// State of the permanent image store, for the setup UI. No filesystem mutation.
 async fn image_assets_state() -> Json<Value> {
+    // Bounded metadata check only: never hash ~10 GB on a UI status poll.
+    // Full size/hash verification happens on import/download and before use.
     match crate::local_models::image_store::root() {
-        Ok(root) => match crate::local_models::image_store::verify_in_place(&root) {
+        Ok(root) => match crate::local_models::image_store::presence(&root) {
             Ok(ready) => Json(json!({"ready":ready,"path":root.to_string_lossy()})),
             Err(e) => Json(json!({"ready":false,"error":e})),
         },
