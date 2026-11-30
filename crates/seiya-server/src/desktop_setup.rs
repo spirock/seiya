@@ -366,7 +366,6 @@ async fn image_assets_info() -> Json<Value> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImageAssetsDownload {
-    directory: String,
     approval: String,
 }
 /// Explicit, operator-approved download into an existing private directory.
@@ -379,23 +378,50 @@ async fn image_assets_download(
     if v.approval != APPROVAL {
         return failure("image_download_approval_required");
     }
-    if v.directory.is_empty() || v.directory.len() > 4096 || v.directory.contains('\0') {
-        return failure("image_directory_invalid");
-    }
     let Ok(_permit) = s.operation.try_acquire() else {
         return failure("operation_busy");
+    };
+    let root = match crate::local_models::image_store::root() {
+        Ok(root) => root,
+        Err(e) => return failure(e),
     };
     let mut shutdown = s.shutdown.subscribe();
     if *shutdown.borrow() {
         return failure("session_closed");
     }
     let result = tokio::select! {
-        value = seiya_observe::image::download::download_into(std::path::Path::new(&v.directory)) => value,
+        value = seiya_observe::image::download::download_into(&root) => value,
         _ = shutdown.changed() => Err("cancelled".into()),
     };
     match result {
         Ok(()) => Json(json!({"downloaded":true})).into_response(),
         Err(e) => failure(e),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageAssetsImport {
+    directory: String,
+}
+/// Import already-owned models into the permanent private store. No network,
+/// no move of the source, no overwrite of verified destinations.
+async fn image_assets_import(Json(v): Json<ImageAssetsImport>) -> Response {
+    if v.directory.is_empty() || v.directory.len() > 4096 || v.directory.contains('\0') {
+        return failure("image_directory_invalid");
+    }
+    match crate::local_models::image_store::import_from(std::path::Path::new(&v.directory)) {
+        Ok(()) => Json(json!({"imported":true})).into_response(),
+        Err(e) => failure(e),
+    }
+}
+/// State of the permanent image store, for the setup UI. No filesystem mutation.
+async fn image_assets_state() -> Json<Value> {
+    match crate::local_models::image_store::root() {
+        Ok(root) => match crate::local_models::image_store::verify_in_place(&root) {
+            Ok(ready) => Json(json!({"ready":ready,"path":root.to_string_lossy()})),
+            Err(e) => Json(json!({"ready":false,"error":e})),
+        },
+        Err(e) => Json(json!({"ready":false,"error":e})),
     }
 }
 #[derive(Deserialize)]
@@ -664,6 +690,8 @@ fn application_at_with_key(
         .route("/api/models/cancel", post(cancel_model_download))
         .route("/api/models/delete", post(delete_model))
         .route("/api/image-assets/info", get(image_assets_info))
+        .route("/api/image-assets/state", get(image_assets_state))
+        .route("/api/image-assets/import", post(image_assets_import))
         .route("/api/image-assets/download", post(image_assets_download))
         .route("/api/pick", post(pick))
         .route("/api/review", post(review))

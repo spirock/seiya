@@ -1185,7 +1185,7 @@ async fn image_download_requires_explicit_approval_and_never_starts_automaticall
             &format!("{prefix}api/image-assets/download"),
             &cookie,
             "http://127.0.0.1:8015",
-            Some(json!({"directory":"/tmp/nowhere", "approval":approval})),
+            Some(json!({"approval":approval})),
         )
         .await;
         assert_eq!(response.status(), 409);
@@ -1194,16 +1194,55 @@ async fn image_download_requires_explicit_approval_and_never_starts_automaticall
             "image_download_approval_required"
         );
     }
-    // A relative directory is rejected by validation before any network call.
+    // A relative import directory is rejected before any filesystem/network work.
     let response = call(
         &app,
-        &format!("{prefix}api/image-assets/download"),
+        &format!("{prefix}api/image-assets/import"),
         &cookie,
-        "",
-        Some(json!({"directory":"relative/path","approval":"image21-turbo-q4-three-assets-noncommercial-evaluation"})),
+        "http://127.0.0.1:8015",
+        Some(json!({"directory":"relative/path"})),
     )
     .await;
     assert_eq!(response.status(), 409);
     let body = json_body(response).await;
-    assert_eq!(body["error"], "download_directory_policy");
+    assert_eq!(body["error"], "image_assets_directory_invalid");
+}
+
+#[tokio::test]
+async fn image_assets_state_reports_readiness_without_mutation() {
+    let (tx, _) = watch::channel(false);
+    let (app, link, _) = application_at(
+        Setup::new(Arc::new(Unsupported), tx),
+        "127.0.0.1:8015".parse().unwrap(),
+    );
+    let entry = call(
+        &app,
+        reqwest::Url::parse(&link).unwrap().path(),
+        "",
+        "",
+        None,
+    )
+    .await;
+    let cookie = entry.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let prefix = entry.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let response = call(
+        &app,
+        &format!("{prefix}api/image-assets/state"),
+        &cookie,
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let body = json_body(response).await;
+    assert!(body["ready"].is_boolean());
 }
