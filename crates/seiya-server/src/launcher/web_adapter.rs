@@ -20,6 +20,34 @@ struct Baseline {
     manager: Option<Vec<u8>>,
     legacy: Option<Vec<u8>>,
 }
+
+/// Inspect the sibling bundled image runtime without executing it. Existing
+/// configured paths are never replaced by detection.
+fn bundled_image_runtime(executable: &std::path::Path, expected: &str) -> Option<PathBuf> {
+    let macos = executable.parent()?;
+    if macos.file_name()? != "MacOS" || macos.parent()?.file_name()? != "Contents" {
+        return None;
+    }
+    let path = macos.parent()?.join("Resources/sdcpp/build/bin/sd-cli");
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > 100 * 1024 * 1024
+    {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    let data = std::fs::read(&canonical).ok()?;
+    (format!("{:x}", Sha256::digest(data)) == expected).then_some(canonical)
+}
+
+fn use_bundled_image_runtime(draft: &mut Draft, bundled: Option<&std::path::Path>) -> bool {
+    let previous = draft.image_binary.clone();
+    draft.image_binary = bundled
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    !previous.is_empty() && previous != draft.image_binary
+}
 fn revision(baseline: &Baseline) -> Vec<u8> {
     Sha256::digest(serde_json::to_vec(baseline).expect("baseline serialization")).to_vec()
 }
@@ -164,11 +192,20 @@ impl Adapter for WebAdapter {
             }
             warning = Some("Solo detección de rutas conocidas. Si falta el motor/almacén compatible debes prepararlo por separado; no se descargó nada.".into());
         }
+        let bundled = std::env::current_exe().ok().and_then(|exe| {
+            bundled_image_runtime(&exe, seiya_observe::image::assets::IMAGE_RUNTIME_SHA256)
+        });
+        let image_path_changed = use_bundled_image_runtime(&mut draft, bundled.as_deref());
         let (path, detected) = crate::local_models::ollama::native(Some(&draft.llm_binary));
         draft.llm_binary = path;
         let warning = Some(format!(
-            "{} {detected} Encontrar el archivo no certifica compatibilidad ni inferencia.",
-            warning.unwrap_or_default()
+            "{} {detected} {} Encontrar el archivo no certifica compatibilidad ni inferencia.",
+            warning.unwrap_or_default(),
+            if image_path_changed {
+                "La ruta de imágenes anterior no se modificó en el perfil; revisa la detección antes de guardar."
+            } else {
+                ""
+            }
         ));
         Ok(Snapshot {
             draft,
@@ -340,6 +377,40 @@ impl Adapter for WebAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_runtime_migration_only_changes_the_draft() {
+        let mut draft = Draft {
+            image_binary: "/old/temporary/sd-cli".into(),
+            image_assets: "/existing/models".into(),
+            ..Draft::default()
+        };
+        assert!(use_bundled_image_runtime(
+            &mut draft,
+            Some(std::path::Path::new("/app/Contents/Resources/sd-cli"))
+        ));
+        assert_eq!(draft.image_binary, "/app/Contents/Resources/sd-cli");
+        assert_eq!(draft.image_assets, "/existing/models");
+        assert!(use_bundled_image_runtime(&mut draft, None));
+        assert!(draft.image_binary.is_empty());
+        assert_eq!(draft.image_assets, "/existing/models");
+    }
+    #[test]
+    fn bundled_image_detection_checks_location_and_hash() {
+        let root = std::env::temp_dir().join(format!("seiya-bundled-{}", uuid::Uuid::new_v4()));
+        let macos = root.join("Seiya.app/Contents/MacOS");
+        let runtime = root.join("Seiya.app/Contents/Resources/sdcpp/build/bin/sd-cli");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+        std::fs::write(&runtime, b"synthetic runtime").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"synthetic runtime"));
+        assert_eq!(
+            bundled_image_runtime(&macos.join("seiya-desktop"), &digest),
+            runtime.canonicalize().ok()
+        );
+        assert!(bundled_image_runtime(&macos.join("seiya-desktop"), "wrong").is_none());
+        assert!(bundled_image_runtime(&root.join("other"), &digest).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn saved_host_requires_confirmed_matching_private_manager() {
         let fixture = crate::launcher::tests::Fixture::new();

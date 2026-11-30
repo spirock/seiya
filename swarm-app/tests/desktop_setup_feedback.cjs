@@ -27,7 +27,7 @@ assert.equal(f.requests(),0);assert.equal(get('setupReviewFeedback').scrolls,0);
 get('setupForm').dispatchEvent({type:'submit'});
 assert.match(get('setupReviewFeedback').textContent,/Revisando/);
 get('setupMessage').textContent='images.binary:absolute_path_required No se reintentó la acción.';f.notify();
-assert.match(get('setupReviewFeedback').textContent,/sd-cli/);assert.match(get('setupReviewFeedback').textContent,/images.binary:absolute_path_required/);assert.equal(get('setupReviewFeedback').scrolls,1);
+assert.match(get('setupReviewFeedback').textContent,/motor de imágenes incluido/);assert.match(get('setupReviewFeedback').textContent,/images.binary:absolute_path_required/);assert.equal(get('setupReviewFeedback').scrolls,1);
 f.notify();assert.equal(get('setupReviewFeedback').scrolls,1,'Polling status must not keep moving the page');
 get('setupForm').dispatchEvent({type:'submit'});get('setupApproval').hidden=false;get('setupMessage').textContent='Revisión de rutas completada.';f.notify();assert.equal(get('setupApproval').scrolls,1);
 get('setupForm').dispatchEvent({type:'invalid',target:get('setupBrain')});assert.match(get('setupReviewFeedback').textContent,/Cerebro/);assert.ok(get('setupBrain').focused);

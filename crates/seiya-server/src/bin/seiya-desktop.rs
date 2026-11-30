@@ -47,6 +47,10 @@ async fn main() -> ExitCode {
             println!("seiya-desktop {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
+        if flag == "--image-runtime-sha256" {
+            println!("{}", seiya_server::image_runtime_identity());
+            return ExitCode::SUCCESS;
+        }
         if flag == "--help" {
             if cfg!(debug_assertions) {
                 println!("Development chat test: seiya-desktop --test-chat (http://localhost:8016/app/, explicit host start, normal runtime guards)");

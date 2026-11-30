@@ -275,7 +275,7 @@ pub async fn image(root: &Path, binary: &Path, assets_dir: &Path) -> Result<Valu
         let build_root=binary.parent().and_then(Path::parent).and_then(Path::parent).ok_or("binary_build_root")?;
         let provenance:Value=serde_json::from_slice(&read(&build_root.join("build-evidence.json"),65536)?).map_err(|_|"binary_provenance_json")?;
         let (_,hash)=assets::hash_reader(File::open(binary).map_err(|_|"binary_open")?,100*1024*1024)?;
-        if hash!="1278350cb9cab953222a6dee539e85dddbac406714b1dfd16f205a5d4f6806a2" || provenance["binary_sha256"].as_str()!=Some(hash.as_str()) || provenance["exit_code"]!=0{return Err("runtime_binary_provenance_changed".into());}
+        if hash!=assets::IMAGE_RUNTIME_SHA256 || provenance["binary_sha256"].as_str()!=Some(hash.as_str()) || provenance["exit_code"]!=0{return Err("runtime_binary_provenance_changed".into());}
         report["binary_sha256"]=json!(hash);
         ImageRequest {prompt:PROMPT.into(),width:512,height:512,seed:42}.validate().map_err(str::to_string)?;
         shared_empty().await?;
