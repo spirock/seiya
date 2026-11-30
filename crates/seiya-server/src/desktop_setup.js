@@ -145,6 +145,16 @@
       if (!el('setupResidency').hidden) out.textContent = loaded === true ? 'Última consulta: modelo cargado en memoria.' : loaded === false ? 'Última consulta: modelo fuera de memoria.' : 'No se pudo confirmar si el modelo está cargado.';
     } catch (_) { out.textContent = 'Estado del modelo no disponible.'; }
   }));
+  el('setupRecheck').addEventListener('click', () => action(async () => {
+    const rec = await api('recovery/recheck', {});
+    message(rec.recovered ? 'Comprobación completada: ya no hay un cierre pendiente.' : 'Sigue sin poderse confirmar el cierre anterior. Cierra otras ventanas de Seiya y vuelve a intentarlo; no se ha borrado nada.');
+    await refresh();
+  }));
+  el('setupDiagnostics').addEventListener('click', () => {
+    const out = el('setupDiagnosticsOut');
+    out.hidden = !out.hidden;
+    out.textContent = out.hidden ? '' : 'Seiya no ha podido confirmar que el proceso de modelo anterior terminó. No se borraron archivos ni se inició ningún modelo. Cierra todas las ventanas de Seiya y usa «Comprobar de nuevo».';
+  });
   el('setupStop').addEventListener('click', () => action(async () => { await api('stop', {}); invalidate(); awaitingStop = true; message('Parada solicitada; esperando confirmación de cierre.'); }));
   el('setupQuit').addEventListener('click', () => action(async () => { await api('quit', {}); message('Cerrando Seiya. Puedes cerrar esta pestaña.'); }));
   let modelPull = false;
@@ -264,6 +274,11 @@
         awaitingStop = false;
         if (v.phase !== 'blocked' && !v.error) message('Motores detenidos. Ya puedes revisar la configuración.');
       }
+      try {
+        const rec = await api('recovery/status');
+        el('setupRecheck').hidden = !rec.blocked;
+        el('setupDiagnostics').hidden = !rec.blocked;
+      } catch (_) { el('setupRecheck').hidden = true; el('setupDiagnostics').hidden = true; }
       if (v.error) message(explain(v.error));
     } catch (_) {
       el('setupEngineState').textContent = 'Motor de Seiya: estado desconocido.';

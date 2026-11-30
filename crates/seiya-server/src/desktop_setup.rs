@@ -234,6 +234,21 @@ async fn status(State(s): State<Arc<Setup>>) -> Json<Value> {
         "inventory_supported":s.adapter.inventory_supported(),"model_manager_supported":crate::local_models::manager::supported(),"automatic_inference_requested":false,"inference_tested":false}),
     )
 }
+/// Human-readable recovery state. Never exposes raw paths or marker bytes.
+async fn recovery_status() -> Json<Value> {
+    let blocked = crate::local_models::desktop::recovery_blocked();
+    Json(json!({
+        "blocked": blocked,
+        "reason": if blocked {
+            "No pudimos confirmar que un modelo anterior terminó de cerrarse. Revisa que no quede ninguna sesión de Seiya abierta y vuelve a comprobarlo."
+        } else { "" }
+    }))
+}
+/// Re-check ownership without starting a model or deleting any evidence.
+async fn recovery_recheck() -> Json<Value> {
+    let blocked = crate::local_models::desktop::recovery_blocked();
+    Json(json!({"blocked":blocked,"recovered":!blocked}))
+}
 async fn residency(State(s): State<Arc<Setup>>) -> Json<Value> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
@@ -683,6 +698,8 @@ fn application_at_with_key(
         .route("/api/residency", post(residency))
         .route("/api/detect", get(detect))
         .route("/api/update-check", post(check_update))
+        .route("/api/recovery/status", get(recovery_status))
+        .route("/api/recovery/recheck", post(recovery_recheck))
         .route("/api/inventory", post(inventory))
         .route("/api/models", get(managed_models))
         .route("/api/models/pull", post(pull_model))
