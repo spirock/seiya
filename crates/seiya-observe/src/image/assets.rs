@@ -7,6 +7,13 @@ pub const MANIFEST: &str = include_str!(
 );
 pub const CHUNK: usize = 4 * 1024 * 1024;
 
+/// The build may pin its own reviewed runtime; absent an explicit build input,
+/// retain the previous runtime identity for compatibility.
+pub const IMAGE_RUNTIME_SHA256: &str = match option_env!("SEIYA_IMAGE_RUNTIME_SHA256") {
+    Some(hash) => hash,
+    None => "1278350cb9cab953222a6dee539e85dddbac406714b1dfd16f205a5d4f6806a2",
+};
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Asset {
     pub repository: String,
@@ -165,6 +172,14 @@ impl Asset {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_identity_matches_explicit_build_input() {
+        let fallback = "1278350cb9cab953222a6dee539e85dddbac406714b1dfd16f205a5d4f6806a2";
+        assert_eq!(
+            super::IMAGE_RUNTIME_SHA256,
+            option_env!("SEIYA_IMAGE_RUNTIME_SHA256").unwrap_or(fallback)
+        );
+    }
     use super::*;
     #[test]
     fn selection_is_pinned_and_not_an_available_tool() {

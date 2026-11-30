@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub(crate) mod desktop;
+pub(crate) mod image_store;
 mod images;
 pub(crate) mod manager;
 #[cfg(all(test, target_os = "macos"))]

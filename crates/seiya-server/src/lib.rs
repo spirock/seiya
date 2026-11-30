@@ -28,6 +28,11 @@ pub mod web_chat;
 #[cfg(target_os = "macos")]
 pub mod web_diagnostics;
 
+/// Identity of the image runtime approved for this compiled Seiya build.
+pub fn image_runtime_identity() -> &'static str {
+    seiya_observe::image::assets::IMAGE_RUNTIME_SHA256
+}
+
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};

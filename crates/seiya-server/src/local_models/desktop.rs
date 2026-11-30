@@ -33,6 +33,26 @@ struct Saved {
     #[serde(default)]
     managed_ollama: bool,
 }
+/// Read-only check for the setup UI: an unresolved native marker blocks a
+/// fresh start. Never deletes, moves or inspects marker contents here.
+pub(crate) fn recovery_blocked() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .map(|home| home.join("Library/Application Support/Seiya/coordination"))
+            .map(|dir| {
+                dir.join(seiya_observe::image::coordination::NATIVE_INFLIGHT)
+                    .symlink_metadata()
+                    .is_ok()
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
 impl Desktop {
     pub(crate) fn new(root: PathBuf, catalog_path: PathBuf) -> Self {
         Self {

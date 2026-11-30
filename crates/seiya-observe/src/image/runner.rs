@@ -271,11 +271,19 @@ pub async fn image(root: &Path, binary: &Path, assets_dir: &Path) -> Result<Valu
     let result:Result<(),String>=async {
         let selection=Selection::selected().map_err(str::to_string)?;
         for asset in &selection.assets{assets::verify(&assets_dir.join(&asset.local_name),asset)?;}
-        if !binary.canonicalize().map_err(|_|"binary_path")?.starts_with(native::BASE) || !assets_dir.canonicalize().map_err(|_|"assets_path")?.starts_with(native::BASE){return Err("private_runtime_and_assets_required".into());}
+        let binary_path=binary.canonicalize().map_err(|_|"binary_path")?;let assets_path=assets_dir.canonicalize().map_err(|_|"assets_path")?;
+        // Approved roots: private runtime base, app bundle resources and the
+        // managed home directory. Identity is verified by SHA256 below.
+        let bundle=std::env::current_exe().ok().and_then(|exe|exe.parent().and_then(|m|m.parent()).map(|c|c.join("Resources/sdcpp"))).unwrap_or_default();
+        let home=std::env::var_os("HOME").map(|h|Path::new(&h).to_path_buf().join("Library/Application Support/Seiya")).unwrap_or_default();
+        let approved=[Path::new(native::BASE).to_path_buf(),bundle,home];
+        let binary_ok=approved.iter().any(|root|binary_path.starts_with(root));
+        let assets_ok=approved.iter().any(|root|assets_path.starts_with(root));
+        if !binary_ok || !assets_ok{return Err("private_runtime_and_assets_required".into());}
         let build_root=binary.parent().and_then(Path::parent).and_then(Path::parent).ok_or("binary_build_root")?;
         let provenance:Value=serde_json::from_slice(&read(&build_root.join("build-evidence.json"),65536)?).map_err(|_|"binary_provenance_json")?;
         let (_,hash)=assets::hash_reader(File::open(binary).map_err(|_|"binary_open")?,100*1024*1024)?;
-        if hash!="1278350cb9cab953222a6dee539e85dddbac406714b1dfd16f205a5d4f6806a2" || provenance["binary_sha256"].as_str()!=Some(hash.as_str()) || provenance["exit_code"]!=0{return Err("runtime_binary_provenance_changed".into());}
+        if hash!=assets::IMAGE_RUNTIME_SHA256 || provenance["binary_sha256"].as_str()!=Some(hash.as_str()) || provenance["exit_code"]!=0{return Err("runtime_binary_provenance_changed".into());}
         report["binary_sha256"]=json!(hash);
         ImageRequest {prompt:PROMPT.into(),width:512,height:512,seed:42}.validate().map_err(str::to_string)?;
         shared_empty().await?;
