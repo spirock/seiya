@@ -192,6 +192,11 @@ impl Adapter for WebAdapter {
             }
             warning = Some("Solo detección de rutas conocidas. Si falta el motor/almacén compatible debes prepararlo por separado; no se descargó nada.".into());
         }
+        // Assets always come from the permanent managed store. A legacy path
+        // from an old profile is never used as the operational assets_dir.
+        if let Ok(assets) = crate::local_models::image_store::root() {
+            draft.image_assets = assets.to_string_lossy().into_owned();
+        }
         let bundled = std::env::current_exe().ok().and_then(|exe| {
             bundled_image_runtime(&exe, seiya_observe::image::assets::IMAGE_RUNTIME_SHA256)
         });

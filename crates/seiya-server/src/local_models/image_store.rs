@@ -2,7 +2,10 @@
 use super::storage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fs, path::{Path, PathBuf}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 const ASSETS: [&str; 3] = [
     "diffusion-q4.gguf",
@@ -27,20 +30,30 @@ pub(crate) fn root() -> Result<PathBuf, String> {
 }
 
 fn selected() -> Result<Vec<Asset>, String> {
-    let manifest: serde_json::Value = serde_json::from_str(
-        include_str!("../../../../contracts/benchmarks/image-candidates/v0.1.0/qwen-image21-turbo-q4.json"),
-    )
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../contracts/benchmarks/image-candidates/v0.1.0/qwen-image21-turbo-q4.json"
+    ))
     .map_err(|_| "image_catalog_invalid")?;
     let mut result = Vec::new();
-    for (value, expected) in manifest["assets"].as_array().ok_or("image_catalog_invalid")?.iter().zip(ASSETS) {
-        let local_name = value["local_name"].as_str().ok_or("image_catalog_invalid")?;
+    for (value, expected) in manifest["assets"]
+        .as_array()
+        .ok_or("image_catalog_invalid")?
+        .iter()
+        .zip(ASSETS)
+    {
+        let local_name = value["local_name"]
+            .as_str()
+            .ok_or("image_catalog_invalid")?;
         if local_name != expected {
             return Err("image_catalog_invalid".into());
         }
         result.push(Asset {
             local_name: local_name.into(),
             bytes: value["bytes"].as_u64().ok_or("image_catalog_invalid")?,
-            sha256: value["sha256"].as_str().ok_or("image_catalog_invalid")?.into(),
+            sha256: value["sha256"]
+                .as_str()
+                .ok_or("image_catalog_invalid")?
+                .into(),
         });
     }
     if result.len() != ASSETS.len() {
@@ -61,9 +74,15 @@ fn hash_file(path: &Path, limit: u64) -> Result<(u64, String), String> {
     let mut digest = Sha256::new();
     loop {
         let count = std::io::Read::read(&mut file, &mut buffer).map_err(|_| "image_asset_read")?;
-        if count == 0 { break; }
-        total = total.checked_add(count as u64).ok_or("image_asset_overflow")?;
-        if total > limit { return Err("image_asset_too_large".into()); }
+        if count == 0 {
+            break;
+        }
+        total = total
+            .checked_add(count as u64)
+            .ok_or("image_asset_overflow")?;
+        if total > limit {
+            return Err("image_asset_too_large".into());
+        }
         digest.update(&buffer[..count]);
     }
     Ok((total, format!("{:x}", digest.finalize())))
@@ -76,7 +95,9 @@ pub(crate) fn verify_in_place(dir: &Path) -> Result<bool, String> {
     }
     for asset in selected()? {
         let path = dir.join(&asset.local_name);
-        if !path.is_file() { return Ok(false); }
+        if !path.is_file() {
+            return Ok(false);
+        }
         let (bytes, hash) = hash_file(&path, asset.bytes)?;
         if bytes != asset.bytes || hash != asset.sha256 {
             return Err("image_asset_mismatch".into());
@@ -99,7 +120,9 @@ pub(crate) fn import_from(source: &Path) -> Result<(), String> {
         let to = target.join(&asset.local_name);
         if to.symlink_metadata().is_ok() {
             let (bytes, hash) = hash_file(&to, asset.bytes)?;
-            if bytes == asset.bytes && hash == asset.sha256 { continue; }
+            if bytes == asset.bytes && hash == asset.sha256 {
+                continue;
+            }
             return Err("image_asset_destination_exists".into());
         }
         let part = target.join(format!("{}.part", asset.local_name));
