@@ -277,6 +277,34 @@ struct Prepared {
     files: RuntimeFiles,
     baseline: u64,
 }
+/// Approved locations for the pinned runtime and its verified assets:
+/// the development/private runtime root, or the app bundle that ships it.
+/// Path prefixes alone never authorize a binary; identity is checked by hash.
+#[cfg(target_os = "macos")]
+fn approved_runtime_roots() -> Vec<std::path::PathBuf> {
+    let mut roots = vec![std::path::PathBuf::from(native::BASE)];
+    if let Some(app) = std::env::current_exe().ok().and_then(|exe| {
+        exe.parent()
+            .and_then(|macos| macos.parent())
+            .map(|contents| contents.join("Resources/sdcpp"))
+    }) {
+        roots.push(app);
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .and_then(|home| home.canonicalize().ok())
+    {
+        roots.push(home.join("Library/Application Support/Seiya"));
+    }
+    roots
+}
+
+/// Managed assets directory accepted for the pinned image pipeline.
+#[cfg(target_os = "macos")]
+fn approved_assets_roots() -> Vec<std::path::PathBuf> {
+    approved_runtime_roots()
+}
+
 fn prepare(
     files: RuntimeFiles,
     control: &Control,
@@ -286,10 +314,18 @@ fn prepare(
     let lease = environment.lease().map_err(|_| Failure::Blocked)?;
     let binary = files.binary.canonicalize().map_err(|_| Failure::Blocked)?;
     let assets = files.assets.canonicalize().map_err(|_| Failure::Blocked)?;
-    if !environment.portable
-        && (!binary.starts_with(native::BASE) || !assets.starts_with(native::BASE))
-    {
-        return Err(Failure::Blocked);
+    if !environment.portable {
+        // Location must be an approved root, and the runtime identity is
+        // verified below by SHA256 against the build-pinned value.
+        let binary_ok = approved_runtime_roots()
+            .iter()
+            .any(|root| binary.starts_with(root));
+        let assets_ok = approved_assets_roots()
+            .iter()
+            .any(|root| assets.starts_with(root));
+        if !binary_ok || !assets_ok {
+            return Err(Failure::Blocked);
+        }
     }
     if environment.portable && (binary != files.binary || assets != files.assets) {
         return Err(Failure::Blocked);
@@ -543,6 +579,29 @@ pub async fn generate_with(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn approved_roots_include_bundle_and_managed_home() {
+        let roots = super::approved_runtime_roots();
+        assert!(
+            roots
+                .iter()
+                .any(|r| r.ends_with("Library/Application Support/Seiya")),
+            "managed home must be approved"
+        );
+        // The private development base stays approved for the legacy flow.
+        assert!(roots.iter().any(|r| r.ends_with(super::native::BASE)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn assets_roots_match_runtime_roots() {
+        assert_eq!(
+            super::approved_runtime_roots(),
+            super::approved_assets_roots()
+        );
+    }
+
     use super::*;
 
     #[test]
