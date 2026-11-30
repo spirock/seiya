@@ -6,7 +6,7 @@
 |---|---|---|
 | SS1 | terminada (código; CI oficial en SS4) | [Paquete verificable y motor interno · macOS](2026-11-30-seiya-simple-s1.md) |
 | SS2 | terminada (código; prueba real en SS4) | [Modelos gestionados y asistente simple](2026-11-30-seiya-simple-s2.md) |
-| SS3 | pendiente | [Migración y recuperación](2026-11-30-seiya-simple-s3.md) |
+| SS3 | terminada (código; prueba real en SS4) | [Migración y recuperación](2026-11-30-seiya-simple-s3.md) |
 | SS4 | pendiente | [Validación real · macOS](2026-11-30-seiya-simple-s4.md) |
 | SS5 | pendiente | [Portabilidad y cierre · Windows/Linux](2026-11-30-seiya-simple-s5.md) |
 

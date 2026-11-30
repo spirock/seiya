@@ -249,6 +249,28 @@ impl Adapter for WebAdapter {
         if bytes.len() > 65536 {
             return Err("manager_too_large".into());
         }
+        // Keep the previous approved profile as a versioned rollback copy.
+        // Written before committing the new file; never overwrites an existing
+        // backup, so repeated interrupted migrations cannot destroy history.
+        if let Some(previous) = read_private(&self.manager()).map_err(str::to_owned)? {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let backup = root(&self.home).join(format!("manager-rollback-{}.json", stamp));
+            if backup.symlink_metadata().is_err() {
+                let mut backup_file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&backup)
+                    .map_err(|_| "manager_rollback_create")?;
+                backup_file
+                    .write_all(&previous)
+                    .and_then(|_| backup_file.sync_all())
+                    .map_err(|_| "manager_rollback_write")?;
+            }
+        }
         let temp = root(&self.home).join(format!("manager-{}.tmp", uuid::Uuid::new_v4()));
         let mut file = OpenOptions::new()
             .create_new(true)
@@ -431,6 +453,22 @@ mod tests {
             std::time::Duration::from_secs(30)
         );
         adapter.save(&approved).unwrap();
+        // A second save keeps the previous approved profile as rollback.
+        let first = fs::read(adapter.manager()).unwrap();
+        let snapshot2 = adapter.snapshot().unwrap();
+        let approved2 = adapter.review(snapshot2.draft, snapshot2.baseline).unwrap();
+        adapter.save(&approved2).unwrap();
+        let backups: Vec<_> = fs::read_dir(root(&fixture.home))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("manager-rollback-")
+            })
+            .collect();
+        assert!(!backups.is_empty(), "rollback copy must be created");
+        assert_eq!(fs::read(backups[0].path()).unwrap(), first);
         let original = fs::read(adapter.manager()).unwrap();
         let (bytes, solo) = adapter.saved_host().unwrap().unwrap();
         assert!(solo);

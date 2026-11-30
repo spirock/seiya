@@ -787,6 +787,18 @@ mod tests {
         fs::write(stable.join("pair-cleanup-uncertain.json"), b"{\"pid\":1}").unwrap();
         assert!(f.coord.clone().archive_native_pending().is_err());
         assert!(stable.join(NATIVE_INFLIGHT).is_file());
+        // A live PID (this process) with a private port must never be archived.
+        fs::write(
+            stable.join("pair-cleanup-uncertain.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "pid": std::process::id(),
+                "port": 49500u16,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(f.coord.clone().archive_native_pending().is_err());
+        assert!(stable.join(NATIVE_INFLIGHT).is_file());
     }
     #[cfg(all(target_os = "macos", debug_assertions))]
     #[test]
