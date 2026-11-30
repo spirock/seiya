@@ -147,7 +147,9 @@
   }));
   el('setupRecheck').addEventListener('click', () => action(async () => {
     const rec = await api('recovery/recheck', {});
-    message(rec.recovered ? 'Comprobación completada: ya no hay un cierre pendiente.' : 'Sigue sin poderse confirmar el cierre anterior. Cierra otras ventanas de Seiya y vuelve a intentarlo; no se ha borrado nada.');
+    // Transient blocks (disk/memory) clear when resources recover; the saved
+    // host restarts automatically on next app launch. No silent retries here.
+    message(rec.recovered ? 'Comprobación completada. Cierra y abre Seiya para reintentar el arranque.' : 'Sigue sin poderse confirmar el cierre anterior. Cierra otras ventanas de Seiya y vuelve a intentarlo; no se ha borrado nada.');
     await refresh();
   }));
   el('setupDiagnostics').addEventListener('click', () => {
@@ -279,6 +281,12 @@
         el('setupRecheck').hidden = !rec.blocked;
         el('setupDiagnostics').hidden = !rec.blocked;
       } catch (_) { el('setupRecheck').hidden = true; el('setupDiagnostics').hidden = true; }
+      try {
+        const d = await api('diagnosis');
+        el('setupRecheck').hidden = !d.blocked;
+        el('setupDiagnostics').hidden = !d.blocked;
+        if (d.blocked && d.reason) message(d.reason + ' → ' + d.action);
+      } catch (_) { /* diagnosis is best-effort; keep raw error below */ }
       if (v.error) message(explain(v.error));
     } catch (_) {
       el('setupEngineState').textContent = 'Motor de Seiya: estado desconocido.';

@@ -413,6 +413,72 @@ async fn image_assets_download(
         Err(e) => failure(e),
     }
 }
+/// Translate a blocked start into a human diagnosis with a single action.
+/// Read-only: no retries, no deletion, no inference is triggered here.
+async fn diagnosis(State(s): State<Arc<Setup>>) -> Json<Value> {
+    let c = s.control.lock().await;
+    let raw = c.error.clone().unwrap_or_default();
+    let (reason, action) = if raw.contains("image_preflight") {
+        match disk_headroom() {
+            Some(free) if free < 4 * 1024u64.pow(3) => (
+                format!("Falta espacio para generar imágenes (hay {free} bytes libres; se necesitan 4 GiB)."),
+                "Liberar espacio y comprobar de nuevo",
+            ),
+            _ => (
+                "No se pudieron verificar los recursos para el modelo de imagen (memoria o archivos)."
+                    .into(),
+                "Comprobar de nuevo",
+            ),
+        }
+    } else if raw.contains("cleanup_unconfirmed") || raw.contains("host_task_failed") {
+        (
+            "No pudimos confirmar que el motor anterior terminó de cerrarse.".into(),
+            "Comprobar de nuevo",
+        )
+    } else if !raw.is_empty() {
+        (format!("Arranque no completado: {raw}"), "Ver diagnóstico")
+    } else {
+        (String::new(), "")
+    };
+    Json(
+        json!({"phase":c.phase,"error":raw,"reason":reason,"action":action,"blocked":!reason.is_empty()}),
+    )
+}
+// `statfs` field widths differ across Unixes, so both conversions are
+// intentional here; lints are scoped to this function only.
+#[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions)]
+fn disk_headroom() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .and_then(|home| {
+                home.join("Library/Application Support/Seiya")
+                    .canonicalize()
+                    .ok()
+            })
+            .and_then(|dir| {
+                let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+                let mut info: std::mem::MaybeUninit<libc::statfs> = std::mem::MaybeUninit::zeroed();
+                // SAFETY: exact-size writable struct and NUL-terminated path.
+                if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+                    return None;
+                }
+                // SAFETY: success initialized the struct.
+                let info = unsafe { info.assume_init() };
+                u64::try_from(info.f_bavail).ok().and_then(|blocks| {
+                    u64::try_from(info.f_bsize)
+                        .ok()
+                        .and_then(|size| blocks.checked_mul(size))
+                })
+            })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImageAssetsImport {
@@ -702,6 +768,7 @@ fn application_at_with_key(
         .route("/api/update-check", post(check_update))
         .route("/api/recovery/status", get(recovery_status))
         .route("/api/recovery/recheck", post(recovery_recheck))
+        .route("/api/diagnosis", get(diagnosis))
         .route("/api/inventory", post(inventory))
         .route("/api/models", get(managed_models))
         .route("/api/models/pull", post(pull_model))
