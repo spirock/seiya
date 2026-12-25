@@ -137,6 +137,7 @@
     }
   }));
   let awaitingStop = false;
+  let startupCode = '', startupNotice = '', recoveryNotice = '';
   el('setupResidency').addEventListener('click', () => action(async () => {
     const out = el('setupResidencyResult');
     out.textContent = 'Consultando el motor…';
@@ -147,15 +148,31 @@
   }));
   el('setupRecheck').addEventListener('click', () => action(async () => {
     const rec = await api('recovery/recheck', {});
-    // Transient blocks (disk/memory) clear when resources recover; the saved
-    // host restarts automatically on next app launch. No silent retries here.
-    message(rec.recovered ? 'Comprobación completada. Cierra y abre Seiya para reintentar el arranque.' : 'Sigue sin poderse confirmar el cierre anterior. Cierra otras ventanas de Seiya y vuelve a intentarlo; no se ha borrado nada.');
+    const notices = {
+      restart_mac: 'Reinicia el Mac. Después abre Seiya y pulsa «Comprobar de nuevo». Los registros siguen guardados.',
+      archived: 'Cierre revisado y registros conservados. Ya puedes abrir el chat.',
+      close_app: 'Cierra la aplicación Seiya, vuelve a abrirla y comprueba el cierre desde la pantalla inicial.',
+      busy: 'Hay otra operación en curso. Espera y vuelve a comprobar.',
+      no_incident: 'No se detectó una revisión pendiente.',
+      still_blocked: 'No hay evidencia suficiente para liberar el motor. Los registros siguen guardados.'
+    };
+    recoveryNotice = notices[rec.state] || notices.still_blocked;
+    message(recoveryNotice);
     await refresh();
+  }));
+  el('setupRetryStart').addEventListener('click', () => action(async () => {
+    try { await api('startup/retry', {}); }
+    finally { await refresh(); }
+  }));
+  el('setupFreshImageHistory').addEventListener('click', () => action(async () => {
+    if (!window.confirm('Seiya intentará abrir un historial de imágenes vacío en el próximo arranque. El historial anterior y tus chats se conservan. ¿Continuar?')) return;
+    await api('image-history/start-fresh', {confirmed:true});
+    message('Cambio solicitado. Cierra y vuelve a abrir Seiya. El cambio solo se aplicará si se confirma que el motor está libre.');
   }));
   el('setupDiagnostics').addEventListener('click', () => {
     const out = el('setupDiagnosticsOut');
     out.hidden = !out.hidden;
-    out.textContent = out.hidden ? '' : 'Seiya no ha podido confirmar que el proceso de modelo anterior terminó. No se borraron archivos ni se inició ningún modelo. Cierra todas las ventanas de Seiya y usa «Comprobar de nuevo».';
+    out.textContent = out.hidden ? '' : [startupNotice, startupCode].filter(Boolean).join('\n');
   });
   el('setupStop').addEventListener('click', () => action(async () => { await api('stop', {}); invalidate(); awaitingStop = true; message('Parada solicitada; esperando confirmación de cierre.'); }));
   el('setupQuit').addEventListener('click', () => action(async () => { await api('quit', {}); message('Cerrando Seiya. Puedes cerrar esta pestaña.'); }));
@@ -262,7 +279,8 @@
     polling = true;
     try {
       const v = await api('status');
-      const phases = {unconfigured:'Sin configurar',saved:'Detenido',starting:'Arrancando',running:'En marcha',stopping:'Deteniéndose',blocked:'Bloqueado; cierre no confirmado'};
+      el('setupFreshImageHistory').hidden = v.image_history_switch_supported !== true || v.phase !== 'running' || typeof seiyaImageHold === 'undefined' || !seiyaImageHold;
+      const phases = {unconfigured:'Sin configurar',saved:'Detenido',starting:'Arrancando',running:'En marcha',stopping:'Deteniéndose',blocked:'No pudo arrancar'};
       const label = 'Motor de Seiya: ' + (phases[v.phase] || 'Estado desconocido') + '.';
       if (el('setupEngineState').textContent !== label) el('setupEngineState').textContent = label;
       el('setupResidency').hidden = v.phase !== 'running' || v.residency_supported !== true;
@@ -276,22 +294,34 @@
         awaitingStop = false;
         if (v.phase !== 'blocked' && !v.error) message('Motores detenidos. Ya puedes revisar la configuración.');
       }
-      try {
-        const rec = await api('recovery/status');
-        el('setupRecheck').hidden = !rec.blocked;
-        el('setupDiagnostics').hidden = !rec.blocked;
-      } catch (_) { el('setupRecheck').hidden = true; el('setupDiagnostics').hidden = true; }
-      try {
-        const d = await api('diagnosis');
-        el('setupRecheck').hidden = !d.blocked;
-        el('setupDiagnostics').hidden = !d.blocked;
-        if (d.blocked && d.reason) message(d.reason + ' → ' + d.action);
-      } catch (_) { /* diagnosis is best-effort; keep raw error below */ }
-      if (v.error) message(explain(v.error));
+      const rec = await api('recovery/status').catch(() => null);
+      const d = v.phase === 'blocked' ? await api('diagnosis').catch(() => null) : null;
+      startupCode = d?.error || v.error || '';
+      startupNotice = d?.reason || rec?.reason || (v.phase === 'blocked' ? 'Seiya no pudo preparar el chat.' : '');
+      if (startupNotice && recoveryNotice) startupNotice = recoveryNotice;
+      if (!startupNotice) recoveryNotice = '';
+      if (startupNotice && v.phase === 'blocked' && v.restored_host === true) {
+        startupNotice = 'Tu perfil está guardado. No necesitas volver a configurarlo. ' + startupNotice;
+      }
+      const retryable = d?.retryable === true && rec?.blocked === false;
+      el('setupRetryStart').hidden = !retryable;
+      el('setupRecheck').hidden = rec?.blocked !== true;
+      el('setupDiagnostics').hidden = !startupNotice;
+      if (!el('setupDiagnosticsOut').hidden) {
+        el('setupDiagnosticsOut').hidden = !startupNotice;
+        el('setupDiagnosticsOut').textContent = [startupNotice, startupCode].filter(Boolean).join('\n');
+      }
+      if (startupNotice) message(startupNotice);
+      if (typeof seiyaSetupNavigation !== 'undefined') {
+        seiyaSetupNavigation.startup(v.phase, startupNotice, retryable, rec?.blocked === true && !retryable);
+      }
     } catch (_) {
       el('setupEngineState').textContent = 'Motor de Seiya: estado desconocido.';
       el('setupResidency').hidden = true; el('setupResidencyResult').textContent = '';
       message('Seiya no está disponible o la sesión caducó. Abre la aplicación de nuevo; no se reenvían acciones.');
+      if (typeof seiyaSetupNavigation !== 'undefined') {
+        seiyaSetupNavigation.startup('offline', 'Seiya no está disponible o la sesión caducó. Abre la aplicación de nuevo.', false);
+      }
     }
     finally { polling = false; }
   }

@@ -1,5 +1,22 @@
 # Chat de texto · recuperación y límites
 
+## Solo chat con Ollama en macOS
+
+El nombre del **cerebro** aparece al lado de Enviar. Abre ese selector
+para elegir un modelo local de Ollama. Esto abre **Solo chat con Ollama**
+con el modelo elegido, sin cambiar el perfil ni el borrador anterior.
+Seiya no descarga nada ni modifica el servicio. Si el host anterior
+de Seiya está activo, confirma su cierre antes de enviar.
+
+El botón **+** agrupa las acciones secundarias. Puedes cerrar
+Configuración con el mismo botón que la abre, con Escape o seleccionando
+una conversación.
+
+El texto aparece mientras Ollama lo genera. Una respuesta interrumpida
+queda marcada como parcial, no se usa como contexto y no se reenvía sola.
+La conversación de este modo vive en esa pestaña; no migra ni sustituye
+el historial del modo con imágenes.
+
 El chat web conserva su diseño HTML/CSS/JavaScript e historial en el navegador.
 El complemento PreparedWeb valida la respuesta antes de guardarla o mostrarla:
 una respuesta incompleta o un estado de fuentes/trabajos inválido produce error,
@@ -25,7 +42,8 @@ pero cerrar/reiniciar Seiya revoca el acceso anterior.
 
 Durante una respuesta puedes escribir otro borrador: el resultado no lo borra.
 Enter envía, Shift+Enter añade línea y la composición IME no envía por accidente.
-La respuesta sigue siendo bufferizada, no streaming de tokens. Abortar una espera
+En el modo aislado (incluye imágenes), la respuesta sigue siendo bufferizada,
+no streaming de tokens. Abortar una espera
 HTTP no acredita cancelación del runtime ni liberación de RAM/VRAM.
 
 ## Configuración dentro del chat

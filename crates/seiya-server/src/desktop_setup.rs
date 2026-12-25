@@ -90,6 +90,13 @@ pub(crate) struct Engine {
     pub done: tokio::task::JoinHandle<Result<(), String>>,
 }
 pub(crate) trait Adapter: Send + Sync {
+    fn image_history_switch_supported(&self) -> bool {
+        false
+    }
+    fn request_image_history_switch(&self) -> Result<(), String> {
+        Err("image_history_not_supported".into())
+    }
+    fn apply_image_history_switch(&self) {}
     fn available(&self) -> bool;
     fn allows_update_check(&self) -> bool {
         true
@@ -115,6 +122,9 @@ pub(crate) trait Adapter: Send + Sync {
     fn snapshot(&self) -> Result<Snapshot, String>;
     fn saved_host(&self) -> Result<Option<(Vec<u8>, bool)>, String> {
         Ok(None)
+    }
+    fn review_image_shutdown(&self) -> Result<&'static str, String> {
+        Err("image_review_not_supported".into())
     }
     fn review(&self, draft: Draft, baseline: Vec<u8>) -> Result<Approval, String>;
     fn save(&self, approval: &Approval) -> Result<(), String>;
@@ -161,6 +171,10 @@ struct Setup {
     bodies: Semaphore,
     mounted: Arc<std::sync::RwLock<Router>>,
     shutdown: watch::Sender<bool>,
+    #[cfg(target_os = "macos")]
+    direct_uncertain: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "macos")]
+    direct_images: Mutex<Option<Arc<crate::image_jobs::ImageJobs>>>,
 }
 impl Setup {
     fn new(adapter: Arc<dyn Adapter>, shutdown: watch::Sender<bool>) -> Arc<Self> {
@@ -183,6 +197,10 @@ impl Setup {
             bodies: Semaphore::new(4),
             mounted: Arc::new(std::sync::RwLock::new(Router::new())),
             shutdown,
+            #[cfg(target_os = "macos")]
+            direct_uncertain: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(target_os = "macos")]
+            direct_images: Mutex::new(None),
         })
     }
 }
@@ -195,8 +213,9 @@ async fn page() -> Html<String> {
     let source = include_str!("../../../swarm-app/seiya/ui.html");
     let shell = source.split("<script>").next().unwrap();
     Html(format!(
-        "{shell}{}<script>{}\n{}\n{}\n{}\n{}\nseiyaMountUpdate(location.href);</script></html>",
+        "{shell}{}<script>const seiyaDirectOllamaEnabled={};\n{}\n{}\n{}\n{}\n{}\nseiyaMountUpdate(location.href);</script></html>",
         include_str!("desktop_setup.html"),
+        cfg!(target_os = "macos"),
         standalone_navigation_script(),
         include_str!("desktop_setup_feedback.js"),
         include_str!("desktop_setup_navigation.js"),
@@ -218,11 +237,11 @@ fn standalone_navigation_script() -> String {
     navigation_script()
         .replace(
             "let baseline = [], approval = null, busy = false, polling = false, runtimeAvailable = true;",
-            "let baseline = [], approval = null, busy = false, polling = false, runtimeAvailable = true;\n   let seiyaInitialPhase = null, seiyaAutoEnterAttempted = false;",
+            "let baseline = [], approval = null, busy = false, polling = false, runtimeAvailable = true;\n   let seiyaAutoEnterAttempted = false;",
         )
         .replace(
             "el('setupEnter').hidden = v.phase !== 'running';",
-            "el('setupEnter').hidden = v.phase !== 'running';\n       if (seiyaInitialPhase === null) seiyaInitialPhase = v.phase === 'starting' && v.restored_host ? 'running' : v.phase;\n       if (seiyaInitialPhase === 'running' && v.phase === 'running' && !busy && !seiyaAutoEnterAttempted) {\n         seiyaAutoEnterAttempted = true;\n         el('setupEnter').click();\n       }",
+            "el('setupEnter').hidden = v.phase !== 'running';\n       if (v.phase !== 'running') seiyaAutoEnterAttempted = false;\n       if (v.phase === 'running' && !busy && !seiyaAutoEnterAttempted) {\n         seiyaAutoEnterAttempted = true;\n         el('setupEnter').click();\n       }",
         )
 }
 async fn status(State(s): State<Arc<Setup>>) -> Json<Value> {
@@ -230,6 +249,7 @@ async fn status(State(s): State<Arc<Setup>>) -> Json<Value> {
     Json(
         json!({"platform":crate::platform::current().os.name(),"architecture":crate::platform::current().architecture,"runtime_available":s.adapter.available(),
         "phase":c.phase,"error":c.error,"chat":c.chat,"restored_host":c.restored,"residency_supported":c.phase=="running" && c.residency.is_some(),
+        "image_history_switch_supported":s.adapter.image_history_switch_supported(),
         "vision_provider":c.vision_provider.as_ref().filter(|_| c.phase=="running").map(|p| &p.role),
         "inventory_supported":s.adapter.inventory_supported(),"model_manager_supported":crate::local_models::manager::supported(),"automatic_inference_requested":false,"inference_tested":false}),
     )
@@ -240,14 +260,62 @@ async fn recovery_status() -> Json<Value> {
     Json(json!({
         "blocked": blocked,
         "reason": if blocked {
-            "No pudimos confirmar que un modelo anterior terminó de cerrarse. Revisa que no quede ninguna sesión de Seiya abierta y vuelve a comprobarlo."
+            "El cierre del generador o del modelo anterior está pendiente de revisión. No vuelvas a configurar ni a enviar la solicitud."
         } else { "" }
     }))
 }
-/// Re-check ownership without starting a model or deleting any evidence.
-async fn recovery_recheck() -> Json<Value> {
+/// Review an explicitly requested historical closure, without starting a host.
+async fn recovery_recheck(State(s): State<Arc<Setup>>) -> Json<Value> {
+    let response = |state| Json(json!({"state":state}));
+    let Ok(_permit) = s.operation.clone().try_acquire_owned() else {
+        return response("busy");
+    };
+    let mut c = s.control.lock().await;
+    if *s.shutdown.borrow() || c.phase != "blocked" || c.stop.is_some() {
+        return response("close_app");
+    }
     let blocked = crate::local_models::desktop::recovery_blocked();
-    Json(json!({"blocked":blocked,"recovered":!blocked}))
+    if !blocked {
+        return response("no_incident");
+    }
+    match s.adapter.review_image_shutdown() {
+        Ok("archived") => {
+            c.error = Some("image_recovery_complete".into());
+            response("archived")
+        }
+        Ok("restart_mac") => response("restart_mac"),
+        _ => response("still_blocked"),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageHistoryApproval {
+    confirmed: bool,
+}
+async fn request_image_history_switch(
+    State(s): State<Arc<Setup>>,
+    Json(input): Json<ImageHistoryApproval>,
+) -> Response {
+    if !input.confirmed
+        || *s.shutdown.borrow()
+        || !s.adapter.image_history_switch_supported()
+        || !s
+            .home
+            .get()
+            .is_some_and(|url| url.starts_with("http://127.0.0.1:8015/app/"))
+    {
+        return failure("image_history_explicit_confirmation_required");
+    }
+    let Ok(_permit) = s.operation.clone().try_acquire_owned() else {
+        return failure("operation_busy");
+    };
+    if *s.shutdown.borrow() || s.control.lock().await.phase != "running" {
+        return failure("image_history_requires_running_desktop");
+    }
+    match s.adapter.request_image_history_switch() {
+        Ok(()) => (StatusCode::ACCEPTED, Json(json!({"scheduled":true}))).into_response(),
+        Err(e) => failure(e),
+    }
 }
 async fn residency(State(s): State<Arc<Setup>>) -> Json<Value> {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -417,66 +485,102 @@ async fn image_assets_download(
 /// Read-only: no retries, no deletion, no inference is triggered here.
 async fn diagnosis(State(s): State<Arc<Setup>>) -> Json<Value> {
     let c = s.control.lock().await;
-    let raw = c.error.clone().unwrap_or_default();
-    let (reason, action) = if raw.contains("image_preflight") {
-        match disk_headroom() {
-            Some(free) if free < 4 * 1024u64.pow(3) => (
-                format!("Falta espacio para generar imágenes (hay {free} bytes libres; se necesitan 4 GiB)."),
-                "Liberar espacio y comprobar de nuevo",
-            ),
-            _ => (
-                "No se pudieron verificar los recursos para el modelo de imagen (memoria o archivos)."
-                    .into(),
-                "Comprobar de nuevo",
-            ),
-        }
-    } else if raw.contains("cleanup_unconfirmed") || raw.contains("host_task_failed") {
-        (
-            "No pudimos confirmar que el motor anterior terminó de cerrarse.".into(),
-            "Comprobar de nuevo",
-        )
-    } else if !raw.is_empty() {
-        (format!("Arranque no completado: {raw}"), "Ver diagnóstico")
-    } else {
-        (String::new(), "")
-    };
+    let raw = c.error.as_deref().unwrap_or_default();
     Json(
-        json!({"phase":c.phase,"error":raw,"reason":reason,"action":action,"blocked":!reason.is_empty()}),
+        json!({"phase":c.phase,"error":raw,"reason":startup_reason(raw),
+            "retryable":can_retry_startup(&c) && s.adapter.available(),
+            "blocked":c.phase == "blocked"}),
     )
 }
-// `statfs` field widths differ across Unixes, so both conversions are
-// intentional here; lints are scoped to this function only.
-#[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions)]
-fn disk_headroom() -> Option<u64> {
+/// Retry only a cleanly failed start, using the same saved-profile validation.
+/// An uncertain stop stays blocked; no profile writes or inference.
+async fn retry_saved_host(State(s): State<Arc<Setup>>) -> Response {
+    let Ok(permit) = s.operation.clone().try_acquire_owned() else {
+        return failure("operation_busy");
+    };
+    let mut c = s.control.lock().await;
     #[cfg(target_os = "macos")]
+    if s.direct_uncertain
+        .load(std::sync::atomic::Ordering::Acquire)
     {
-        use std::os::unix::ffi::OsStrExt;
-        std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .and_then(|home| {
-                home.join("Library/Application Support/Seiya")
-                    .canonicalize()
-                    .ok()
-            })
-            .and_then(|dir| {
-                let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-                let mut info: std::mem::MaybeUninit<libc::statfs> = std::mem::MaybeUninit::zeroed();
-                // SAFETY: exact-size writable struct and NUL-terminated path.
-                if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
-                    return None;
-                }
-                // SAFETY: success initialized the struct.
-                let info = unsafe { info.assume_init() };
-                u64::try_from(info.f_bavail).ok().and_then(|blocks| {
-                    u64::try_from(info.f_bsize)
-                        .ok()
-                        .and_then(|size| blocks.checked_mul(size))
-                })
-            })
+        return failure("ollama_direct_result_uncertain");
     }
-    #[cfg(not(target_os = "macos"))]
+    let manual_desktop_start = cfg!(target_os = "macos")
+        && s.home
+            .get()
+            .is_some_and(|home| crate::settings_menu::desktop_port(home) == Ok(8015))
+        && c.stop.is_none()
+        && matches!(c.phase, "unconfigured" | "saved");
+    if *s.shutdown.borrow()
+        || !(can_retry_startup(&c) || manual_desktop_start)
+        || !s.adapter.available()
     {
-        None
+        return failure("startup_retry_unavailable");
+    }
+    let (profile, solo) = match s.adapter.saved_host() {
+        Ok(Some(saved)) => saved,
+        Ok(None) => return failure("startup_retry_unavailable"),
+        Err(e) => {
+            c.error = Some(e);
+            return failure("startup_profile_unavailable");
+        }
+    };
+    #[cfg(target_os = "macos")]
+    if !s.release_direct_images().await {
+        return failure("image_jobs_busy");
+    }
+    let (stop, rx) = watch::channel(false);
+    c.stop = Some(stop);
+    c.phase = "starting";
+    c.error = None;
+    c.restored = true;
+    drop(c);
+    start_host(s, permit, profile, solo, rx);
+    (StatusCode::ACCEPTED, Json(json!({"phase":"starting"}))).into_response()
+}
+fn can_retry_startup(c: &Control) -> bool {
+    c.phase == "blocked"
+        && c.stop.is_none()
+        && matches!(
+            c.error.as_deref(),
+            Some(
+                "shared_lease_busy"
+                    | "image_recovery_complete"
+                    | "gemma_web_disk_reserve"
+                    | "gemma_web_swap_unknown"
+                    | "gemma_web_preflight_not_normal_stable"
+                    | "gemma_web_shared_inventory"
+                    | "shared_model_resident_no_adoption"
+            )
+        )
+}
+fn startup_reason(code: &str) -> &'static str {
+    match code {
+        "selected_manifest_target" | "selected_blob_missing" =>
+            "No se encontraron todos los archivos del modelo de chat guardado.",
+        "selected_manifest_target_changed" | "selected_manifest_digest_changed" | "selected_blob_type_or_size" =>
+            "El modelo de chat instalado no coincide con el perfil guardado.",
+        "shared_lease_busy" => "Otro proceso está usando el motor local de Seiya.",
+        "image_recovery_complete" => "Cierre revisado y registros conservados. Ya puedes abrir el chat.",
+        "shared_model_resident_no_adoption" =>
+            "Ollama ya tiene un modelo activo. Espera a que termine antes de reintentar.",
+        "gemma_web_shared_inventory" =>
+            "No se pudo consultar el servicio local de Ollama. Comprueba que esté disponible.",
+        "gemma_web_swap_unknown" => "No se pudo comprobar el estado de la memoria del equipo.",
+        "gemma_web_disk_reserve" => "Falta espacio libre para iniciar el chat (se necesitan 4 GiB).",
+        "gemma_web_preflight_not_normal_stable" =>
+            "La memoria del equipo no está lo bastante estable para iniciar el chat.",
+        "" => "",
+        "native_model_pending_operator_review_required"
+        | "test_model_pending_operator_review_required"
+        | "external_http_pending_operator_review_required"
+        | "model_cleanup_quarantined_operator_review_required" =>
+            "No pudimos confirmar que el motor anterior terminó de cerrarse.",
+        _ if code.contains("cleanup_unconfirmed") || code == "host_task_failed" =>
+            "No pudimos confirmar que el motor anterior terminó de cerrarse.",
+        _ if code.starts_with("image_preflight:") =>
+            "No se pudo completar la comprobación de imágenes. No se conoce cuál de sus verificaciones falló.",
+        _ => "Seiya no pudo preparar el chat. Consulta el diagnóstico antes de reintentar.",
     }
 }
 #[derive(Deserialize)]
@@ -589,6 +693,13 @@ async fn confirm(State(s): State<Arc<Setup>>, Json(v): Json<Confirm>) -> Respons
     if c.stop.is_some() {
         return failure("runtime_busy");
     }
+    #[cfg(target_os = "macos")]
+    if v.start
+        && s.direct_uncertain
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return failure("ollama_direct_result_uncertain");
+    }
     let Some(reviewed) = c.reviewed.take() else {
         return failure("review_required");
     };
@@ -600,6 +711,10 @@ async fn confirm(State(s): State<Arc<Setup>>, Json(v): Json<Confirm>) -> Respons
     }
     if v.start && (!s.adapter.available() || !s.adapter.supports(&reviewed.approval.draft)) {
         return failure("selected_roles_not_supported_by_runtime");
+    }
+    #[cfg(target_os = "macos")]
+    if !s.release_direct_images().await {
+        return failure("image_jobs_busy");
     }
     if let Err(e) = s.adapter.save(&reviewed.approval) {
         return failure(e);
@@ -755,20 +870,27 @@ fn application_at_with_key(
     address: std::net::SocketAddr,
     key: Option<String>,
 ) -> (Router, String, String) {
+    let unified = cfg!(target_os = "macos")
+        && address == std::net::SocketAddr::from(([127, 0, 0, 1], 8015))
+        && key.is_none();
     let page_route = if address.port() == 8016 && key.is_none() {
         get(preview::page)
     } else {
         get(page)
     };
     let inner = Router::new()
-        .route("/", page_route)
         .route("/api/status", get(status))
         .route("/api/residency", post(residency))
         .route("/api/detect", get(detect))
         .route("/api/update-check", post(check_update))
         .route("/api/recovery/status", get(recovery_status))
         .route("/api/recovery/recheck", post(recovery_recheck))
+        .route(
+            "/api/image-history/start-fresh",
+            post(request_image_history_switch),
+        )
         .route("/api/diagnosis", get(diagnosis))
+        .route("/api/startup/retry", post(retry_saved_host))
         .route("/api/inventory", post(inventory))
         .route("/api/models", get(managed_models))
         .route("/api/models/pull", post(pull_model))
@@ -785,6 +907,17 @@ fn application_at_with_key(
         .route("/api/enter", post(enter))
         .route("/api/stop", post(stop))
         .route("/api/quit", post(quit));
+    let inner = if unified {
+        inner.route("/settings", page_route)
+    } else {
+        inner.route("/", page_route)
+    };
+    #[cfg(target_os = "macos")]
+    let inner = if unified {
+        inner.merge(ollama_direct::router())
+    } else {
+        inner
+    };
     #[cfg(target_os = "linux")]
     let inner = if address.port() == 8015 {
         inner
@@ -797,6 +930,22 @@ fn application_at_with_key(
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(axum::middleware::from_fn_with_state(s.clone(), admission))
         .with_state(s.clone());
+    #[cfg(target_os = "macos")]
+    let inner = if address == std::net::SocketAddr::from(([127, 0, 0, 1], 8015)) && key.is_none() {
+        inner.merge(
+            crate::tools::text_web::router(
+                format!("http://{address}"),
+                s.shutdown.subscribe(),
+                s.operation.clone(),
+            )
+            .merge(crate::tools::search_web::router(format!(
+                "http://{address}"
+            )))
+            .layer(axum::middleware::from_fn_with_state(s.clone(), admission)),
+        )
+    } else {
+        inner
+    };
     let persistent_test = key.is_some();
     let (app, bootstrap, home) = if persistent_test {
         crate::pair_trial::access::desktop_shell_with_key(address, inner, key)
@@ -870,7 +1019,7 @@ async fn run_at(
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let listener = match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => listener,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Err(e) if port == 8015 && e.kind() == std::io::ErrorKind::AddrInUse => {
             let home = reopen::current().await?;
             return open(home).await.map(|_| ());
@@ -893,7 +1042,7 @@ async fn run_at(
             Some(crate::pair_trial::access::test_key()?),
         )
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _reopen = if port == 8015 {
         Some(reopen::serve(_home)?)
     } else {
@@ -901,7 +1050,12 @@ async fn run_at(
     };
     // A previously approved manager can prepare the host again, not a model.
     // Missing/invalid state stays visible in setup; never retry or rewrite it.
-    restore_saved_host(&state).await;
+    if port == 8015 {
+        state.adapter.apply_image_history_switch();
+    }
+    if !cfg!(target_os = "macos") || port != 8015 {
+        restore_saved_host(&state).await;
+    }
     let mut server = tokio::spawn(async move { axum::serve(listener, app).await });
     let opened =
         tokio::select! { value=open(bootstrap)=>value, _=rx.changed()=>Err("cancelled".into()) };
@@ -916,6 +1070,14 @@ async fn run_at(
     signal.abort();
     let _ = signal.await;
     let _ = stop(State(state.clone())).await;
+    #[cfg(target_os = "macos")]
+    let images_drained = {
+        let images = state.direct_images.lock().await.take();
+        match images {
+            Some(images) => images.shutdown().await,
+            None => true,
+        }
+    };
     // Stop remains live until all runtime work confirms cleanup; no force-kill.
     loop {
         let c = state.control.lock().await;
@@ -932,6 +1094,10 @@ async fn run_at(
     let c = state.control.lock().await;
     if c.phase == "blocked" && c.stop.is_some() {
         return Err("host_cleanup_unconfirmed".into());
+    }
+    #[cfg(target_os = "macos")]
+    if !images_drained {
+        return Err("image_cleanup_unconfirmed".into());
     }
     if server_ended {
         return Err("desktop_web_ended_unexpectedly".into());
@@ -987,9 +1153,9 @@ async fn termination() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(debug_assertions, target_os = "macos")))]
 struct Unsupported;
-#[cfg(test)]
+#[cfg(any(test, all(debug_assertions, target_os = "macos")))]
 impl Adapter for Unsupported {
     fn available(&self) -> bool {
         false
@@ -1015,12 +1181,69 @@ pub async fn launch() -> Result<(), String> {
 }
 #[cfg(target_os = "linux")]
 mod calculator;
+#[cfg(target_os = "macos")]
+mod direct_images;
+#[cfg(target_os = "macos")]
+pub(crate) mod ollama_direct;
 mod preview;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod reopen;
 /// Local UI-only test server on 8016. Never constructs a native runtime adapter.
 pub async fn launch_preview() -> Result<(), String> {
     preview::launch().await
+}
+
+/// Isolated desktop UI for testing chat and workspace tools without installing a package.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+pub async fn launch_dev_workspace() -> Result<(), String> {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], 8017));
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|_| "development_port_8017_unavailable")?;
+    let (shutdown, rx) = watch::channel(false);
+    let state = Setup::new(Arc::new(Unsupported), shutdown.clone());
+    let inner = ollama_direct::workspace_router()
+        .with_state(state.clone())
+        .merge(
+            crate::tools::text_web::router(
+                format!("http://{address}"),
+                rx,
+                state.operation.clone(),
+            )
+            .merge(crate::tools::search_web::router(format!(
+                "http://{address}"
+            ))),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            admission,
+        ));
+    let (app, bootstrap, home) = crate::pair_trial::access::desktop_shell(address, inner);
+    state
+        .home
+        .set(home)
+        .map_err(|_| "desktop_home_already_set")?;
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        termination().await;
+        shutdown.send_replace(true);
+    });
+    tokio::try_join!(
+        async { server.await.map_err(|_| "development_server_failed") },
+        async {
+            let status = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::new("/usr/bin/open")
+                    .arg(bootstrap)
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await
+            .map_err(|_| "browser_open_timeout")?
+            .map_err(|_| "browser_open_failed")?;
+            status.success().then_some(()).ok_or("browser_open_failed")
+        }
+    )?;
+    Ok(())
 }
 /// Full desktop flow on the dedicated test port. No automatic start/inference.
 pub async fn launch_test_chat() -> Result<(), String> {

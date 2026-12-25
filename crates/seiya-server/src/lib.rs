@@ -4,6 +4,8 @@ pub mod config;
 pub mod desktop_config;
 pub mod desktop_setup;
 pub mod diagnostics;
+#[cfg(target_os = "macos")]
+mod image_history_switch;
 pub mod image_jobs;
 #[cfg(target_os = "macos")]
 pub mod image_web;
@@ -22,6 +24,8 @@ pub mod reader;
 pub mod runtime;
 pub mod scheduler;
 mod settings_menu;
+#[cfg(target_os = "macos")]
+pub(crate) mod sqlite_store;
 mod sse;
 pub mod update_check;
 pub mod web_chat;
@@ -717,3 +721,4 @@ impl BoundServer {
 }
 #[cfg(test)]
 mod assist_proposal;
+mod tools;

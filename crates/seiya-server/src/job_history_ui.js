@@ -27,9 +27,38 @@ async function seiyaChatFetch(headers,payload){return seiyaControlFetch(async si
  const r=await fetch('/api/chat',{method:'POST',headers,signal,body:JSON.stringify(payload)});let data;try{data=await r.json();}catch{throw Error('Respuesta de chat inválida; estado incierto, no reenvíes sin comprobar.');}
  if(!r.ok)throw seiyaHttpError(r,data);return{ok:true,json:async()=>data};
 },150000);}
-async function seiyaHealthFetch(headers){return seiyaControlFetch(async signal=>{
- const r=await fetch('/health',{headers,signal});let data;try{data=await r.json();}catch{throw Error('Estado del host inválido.');}if(!r.ok)throw seiyaHttpError(r,data);return{ok:true,json:async()=>data};
-});}
+let seiyaHealthFlight=null,seiyaHealthRetry=null,seiyaHealthFailures=0,seiyaHealthEpoch=0;
+const seiyaHealthBackoff=[1000,2000,4000,8000];
+function seiyaResetHealthRetry(){seiyaHealthEpoch++;clearTimeout(seiyaHealthRetry);seiyaHealthRetry=null;seiyaHealthFailures=0;}
+async function seiyaHealthFetch(headers){
+ await Promise.resolve(); // The initial call precedes this appended script's state initialization.
+ const epoch=seiyaHealthEpoch;
+ if(seiyaHealthFlight?.epoch===epoch)return seiyaHealthFlight.promise;
+ const promise=seiyaControlFetch(async signal=>{
+  const r=await fetch('/health',{headers,signal,cache:'no-store'});let data;
+  try{data=await r.json();}catch{if(r.ok)throw Error('Estado del host inválido.');}
+  if(epoch!==seiyaHealthEpoch)throw Error('Consulta anterior sustituida.');
+  if(!r.ok)throw seiyaHttpError(r,data);
+  if(data?.status!=='ok')throw Error('Estado del host inválido.');
+  clearTimeout(seiyaHealthRetry);seiyaHealthRetry=null;seiyaHealthFailures=0;
+  return{ok:true,json:async()=>data};
+ },5000).catch(error=>{
+  if(epoch===seiyaHealthEpoch&&!seiyaHistoryAuthBlocked&&!seiyaHealthRetry&&seiyaHealthFailures<seiyaHealthBackoff.length){
+   seiyaHealthRetry=setTimeout(()=>{seiyaHealthRetry=null;if(epoch===seiyaHealthEpoch&&!seiyaHistoryAuthBlocked)refreshRuntimeStatus();},seiyaHealthBackoff[seiyaHealthFailures++]);
+  }
+  throw error;
+ }).finally(()=>{if(seiyaHealthFlight?.epoch===epoch)seiyaHealthFlight=null;});
+ seiyaHealthFlight={epoch,promise};
+ return promise;
+}
+function seiyaHealthLabel(data){
+ const runtime=data.runtime_status, residency=runtime?.managed_residency, images=data.images;
+ const held=residency?.phase==='quarantined'||images?.quarantined===true;
+ const chat=data.chat?.available===false?'no disponible':residency?.phase==='quarantined'?'cierre pendiente de revisión':
+   residency?.role==='image'?'ocupado por una imagen':runtime?.admission==='blocked'?'no disponible':runtime?.admission==='host_injected'?'disponible':'sin confirmar';
+ const image=held?'cierre pendiente de revisión':!images?.configured?'no configuradas':images.available?'disponibles':'no disponibles ahora';
+ return `Conexión: activa · Chat: ${chat} · Imágenes: ${image}.`;
+}
 const seiyaJobOpenRequests=new Map();
 function seiyaJobHistoryCapabilities(cap){seiyaJobHistoryEnabled=cap?.history_enabled===true||cap?.enabled===true;seiyaJobHistoryDurable=cap?.volatile===false;if(seiyaJobHistoryEnabled)refreshJobs();}
 jobSession=async function(id){
@@ -64,15 +93,15 @@ renderJobs=function(data,chatId,session){
 const seiyaLegacyOpenChat=openChat;
 openChat=function(id){
  if(seiyaHistoryDeleting)return;
- if(id!==activeId){jobsPanel.hidden=true;if(typeof seiyaImagePanel!=='undefined')seiyaImagePanel.hidden=true;}
+ if(id!==activeId){jobsPanel.hidden=true;if(typeof seiyaImagePanel!=='undefined')seiyaImagePanel.hidden=true;if(typeof seiyaImageArchive!=='undefined'){seiyaImageArchive.hidden=true;seiyaImageArchive.replaceChildren();}}
  seiyaLegacyOpenChat(id);
  if(typeof seiyaSetImageMode==='function'&&!busy)seiyaSetImageMode(Boolean(activeChat()?.imagePending));
  refreshJobs();if(typeof seiyaRefreshImages==='function')seiyaRefreshImages();
 };
 const seiyaLegacyCheckConnection=$('checkRuntime').onclick;
-async function seiyaReviewConnection(){seiyaHistoryAuthBlocked=false;jobSessions.clear();if(typeof seiyaImageSessions!=='undefined')seiyaImageSessions.clear();await seiyaLegacyCheckConnection();await refreshJobs();if(typeof seiyaRefreshImages==='function')await seiyaRefreshImages();}
+async function seiyaReviewConnection(){seiyaHistoryAuthBlocked=false;seiyaResetHealthRetry();jobSessions.clear();if(typeof seiyaImageSessions!=='undefined')seiyaImageSessions.clear();await seiyaLegacyCheckConnection();await refreshJobs();if(typeof seiyaRefreshImages==='function')await seiyaRefreshImages();}
 $('checkRuntime').onclick=seiyaReviewConnection;$('key').onchange=seiyaReviewConnection;
-globalThis.addEventListener?.('online',()=>{if(!seiyaHistoryAuthBlocked){refreshRuntimeStatus();refreshJobs();if(typeof seiyaRefreshImages==='function')seiyaRefreshImages();}});
+globalThis.addEventListener?.('online',()=>{if(!seiyaHistoryAuthBlocked){seiyaResetHealthRetry();refreshRuntimeStatus();}});
 async function seiyaDeleteHistoryChat(e){
  if(!seiyaJobHistoryEnabled&&typeof seiyaImageSession!=='function')return;
  e.preventDefault();e.stopImmediatePropagation();if(busy||seiyaHistoryDeleting)return;

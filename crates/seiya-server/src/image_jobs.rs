@@ -22,12 +22,16 @@ pub type Work = Pin<Box<dyn Future<Output = Result<Vec<u8>, Failure>> + Send>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Blocked,
+    MemoryBudget,
     Cancelled,
     Failed,
     Uncertain,
 }
 pub trait Executor: Send + Sync + 'static {
     fn available(&self) -> bool {
+        false
+    }
+    fn maps_weights(&self) -> bool {
         false
     }
     /// Return bytes ONLY after owned execution/cleanup is confirmed. Uncertain
@@ -38,6 +42,15 @@ pub trait Executor: Send + Sync + 'static {
         cancel: watch::Receiver<bool>,
         stage: watch::Sender<ImageStage>,
     ) -> Work;
+    fn generate_bound(
+        &self,
+        _job: uuid::Uuid,
+        request: ImageRequest,
+        cancel: watch::Receiver<bool>,
+        stage: watch::Sender<ImageStage>,
+    ) -> Work {
+        self.generate(request, cancel, stage)
+    }
 }
 pub trait Admission: Send + Sync + 'static {
     fn allows_image(&self) -> bool;
@@ -78,6 +91,9 @@ pub enum Command {
     Open {
         conversation_id: String,
     },
+    Archived {
+        conversation_id: String,
+    },
     Forget {
         session: String,
     },
@@ -88,6 +104,10 @@ pub enum Command {
     },
     List {
         session: String,
+    },
+    Receipt {
+        session: String,
+        request_id: String,
     },
     Status {
         session: String,
@@ -160,6 +180,26 @@ struct SavedJob {
     error: Option<String>,
     metadata: Value,
 }
+fn archived_by_conversation(snapshot: Value) -> Result<BTreeMap<String, Vec<Value>>, String> {
+    let saved: Saved = serde_json::from_value(snapshot).map_err(|_| "image_archive_invalid")?;
+    if saved.version != 1 || saved.jobs.len() > 8 || saved.conversations.len() > 16 {
+        return Err("image_archive_invalid".into());
+    }
+    let mut result = BTreeMap::new();
+    for (conversation, session) in saved.conversations {
+        if !id(&conversation) || !valid_token(&session) || !saved.sessions.contains(&session) {
+            return Err("image_archive_invalid".into());
+        }
+        let rows = saved
+            .jobs
+            .iter()
+            .filter(|j| j.owner == session)
+            .map(|j| json!({"job_id":j.id,"phase":j.phase}))
+            .collect();
+        result.insert(conversation, rows);
+    }
+    Ok(result)
+}
 fn valid_token(t: &str) -> bool {
     t.len() == 64
         && t.bytes()
@@ -173,6 +213,7 @@ fn restored_error(value: Option<&str>, interrupted: bool) -> Option<&'static str
         "pool_quarantined" => "pool_quarantined",
         "queue_deadline" => "queue_deadline",
         "permission_or_resources" => "permission_or_resources",
+        "generation_memory_budget" => "generation_memory_budget",
         "deadline" => "deadline",
         "artifact_capacity" => "artifact_capacity",
         "generation_or_png_validation_failed" => "generation_or_png_validation_failed",
@@ -180,11 +221,13 @@ fn restored_error(value: Option<&str>, interrupted: bool) -> Option<&'static str
         "executor_dropped_or_panicked" => "executor_dropped_or_panicked",
         "host_shutdown_cleanup_unconfirmed" => "host_shutdown_cleanup_unconfirmed",
         "interrupted_by_restart_no_replay" => "interrupted_by_restart_no_replay",
+        "interrupted_reviewed_no_replay" => "interrupted_reviewed_no_replay",
         _ => "restored_failure",
     })
 }
 pub struct ImageJobs {
     store: Option<crate::job_store::Store>,
+    archived: Option<BTreeMap<String, Vec<Value>>>,
     storage_failed: AtomicBool,
     registry: Mutex<Registry>,
     executor: Arc<dyn Executor>,
@@ -234,10 +277,34 @@ impl ImageJobs {
         root: &std::path::Path,
     ) -> Result<Arc<Self>, String> {
         let mut jobs = Self::new(executor, admission);
-        Self::attach_store(&mut jobs, root)?;
+        Self::attach_store_with_review(&mut jobs, root, |_| Ok(false))?;
         Ok(jobs)
     }
+    pub(crate) fn persistent_with_review(
+        executor: Arc<dyn Executor>,
+        admission: Arc<dyn Admission>,
+        root: &std::path::Path,
+        reviewed: impl Fn(uuid::Uuid) -> Result<bool, String>,
+        archive: Option<Value>,
+    ) -> Result<Arc<Self>, String> {
+        let mut jobs = Self::new(executor, admission);
+        Self::attach_store_with_review(&mut jobs, root, reviewed)?;
+        if let Some(archive) = archive {
+            Arc::get_mut(&mut jobs)
+                .ok_or("archive_before_sharing")?
+                .archived = Some(archived_by_conversation(archive)?);
+        }
+        Ok(jobs)
+    }
+    #[cfg(test)]
     fn attach_store(jobs: &mut Arc<Self>, root: &std::path::Path) -> Result<(), String> {
+        Self::attach_store_with_review(jobs, root, |_| Ok(false))
+    }
+    fn attach_store_with_review(
+        jobs: &mut Arc<Self>,
+        root: &std::path::Path,
+        reviewed: impl Fn(uuid::Uuid) -> Result<bool, String>,
+    ) -> Result<(), String> {
         let store = crate::job_store::Store::open(root)?;
         let own = Arc::get_mut(jobs).ok_or("attach_store_before_sharing")?;
         if let Some((manifest, mut blobs)) = store.load()? {
@@ -270,6 +337,17 @@ impl ImageJobs {
                 return Err("image_snapshot_conversation".into());
             }
             let mut quarantine = saved.quarantined;
+            let mut reconciled = false;
+            // A global pool latch can only be cleared when exactly one
+            // unresolved record accounts for it. Never clear a bare latch.
+            let sole_incident = saved
+                .jobs
+                .iter()
+                .filter(|j| {
+                    j.phase == Phase::Quarantined || (j.phase.active() && j.phase != Phase::Queued)
+                })
+                .count()
+                == 1;
             for r in saved.jobs {
                 r.request.validate().map_err(|_| "image_snapshot_request")?;
                 if !id(&r.id)
@@ -288,7 +366,19 @@ impl ImageJobs {
                 {
                     return Err("image_snapshot_duplicate_request".into());
                 }
-                let phase = if r.phase == Phase::Queued {
+                let approved = sole_incident
+                    && (matches!(
+                        r.error.as_deref(),
+                        Some("cleanup_unconfirmed" | "interrupted_by_restart_no_replay")
+                    ) && r.phase == Phase::Quarantined
+                        || (r.phase.active() && r.phase != Phase::Queued))
+                    && uuid::Uuid::parse_str(&r.id)
+                        .ok()
+                        .is_some_and(|job| reviewed(job).unwrap_or(false));
+                let phase = if approved {
+                    reconciled = true;
+                    Phase::Failed
+                } else if r.phase == Phase::Queued {
                     Phase::Cancelled
                 } else if r.phase.active() {
                     quarantine = true;
@@ -328,13 +418,20 @@ impl ImageJobs {
                         cancel,
                         user_cancel: r.user_cancel,
                         artifact,
-                        error: restored_error(r.error.as_deref(), r.phase.active()),
+                        error: if approved {
+                            Some("interrupted_reviewed_no_replay")
+                        } else {
+                            restored_error(r.error.as_deref(), r.phase.active())
+                        },
                         deadline: tokio::time::Instant::now(),
                     },
                 );
             }
             if !blobs.is_empty() || state.artifact_bytes > MAX_ARTIFACT_BYTES {
                 return Err("image_snapshot_unreferenced_blobs".into());
+            }
+            if reconciled {
+                quarantine = false;
             }
             own.registry = Mutex::new(state);
             own.quarantined.store(quarantine, Ordering::Release);
@@ -464,6 +561,7 @@ impl ImageJobs {
     ) -> Arc<Self> {
         Arc::new(Self {
             store: None,
+            archived: None,
             storage_failed: AtomicBool::new(false),
             registry: Mutex::new(Registry {
                 tasks: Default::default(),
@@ -482,7 +580,15 @@ impl ImageJobs {
         })
     }
     pub fn capabilities(&self) -> Value {
-        json!({"available":self.decoder_supported&&self.executor.available()&&!self.storage_failed.load(Ordering::Acquire)&&!self.quarantined.load(Ordering::Acquire)&&self.admission.allows_image(),"version":"image-jobs-v1","width":512,"height":512,"max_prompt_bytes":2048,"max_png_bytes":MAX_PNG_BYTES,"volatile":self.store.is_none(),"history_recovery":true,"storage_failed":self.storage_failed.load(Ordering::Acquire),"quarantined":self.quarantined.load(Ordering::Acquire),"progress_percent":null})
+        json!({"available":self.decoder_supported&&self.executor.available()&&!self.storage_failed.load(Ordering::Acquire)&&!self.quarantined.load(Ordering::Acquire)&&self.admission.allows_image(),"version":"image-jobs-v1","width":512,"height":512,"max_prompt_bytes":2048,"max_png_bytes":MAX_PNG_BYTES,"volatile":self.store.is_none(),"history_recovery":true,"storage_failed":self.storage_failed.load(Ordering::Acquire),"quarantined":self.quarantined.load(Ordering::Acquire),"progress_percent":null,"weight_loading":if self.executor.maps_weights() {"mmap"} else {"default"}})
+    }
+    pub(crate) fn has_archive(&self) -> bool {
+        self.archived.is_some()
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn can_release(&self) -> bool {
+        let state = self.registry.lock().unwrap();
+        state.tasks.is_empty() && !state.jobs.values().any(|job| job.phase.active())
     }
     fn quarantine(&self, id: &str, error: &'static str) {
         self.quarantined.store(true, Ordering::Release);
@@ -527,6 +633,15 @@ impl ImageJobs {
         Ok(reply)
     }
     fn command(self: &Arc<Self>, command: Command) -> Result<Reply, Error> {
+        if let Command::Archived { conversation_id } = command {
+            if !id(&conversation_id) {
+                return Err(Error::Invalid);
+            }
+            let archive = self.archived.as_ref().ok_or(Error::Unknown)?;
+            return Ok(Reply::Json(
+                json!({"jobs":archive.get(&conversation_id).map(Vec::as_slice).unwrap_or_default()}),
+            ));
+        }
         if let Command::Open { conversation_id } = command {
             if !id(&conversation_id) {
                 return Err(Error::Invalid);
@@ -569,6 +684,7 @@ impl ImageJobs {
         let session = match &command {
             Command::Submit { session, .. }
             | Command::List { session }
+            | Command::Receipt { session, .. }
             | Command::Status { session, .. }
             | Command::Cancel { session, .. }
             | Command::Artifact { session, .. } => session,
@@ -659,6 +775,23 @@ impl ImageJobs {
             Command::List { session } => Ok(Reply::Json(
                 json!({"jobs":s.jobs.iter().filter(|(_,j)|j.owner==session).map(|(key,j)|view(key,j)).collect::<Vec<_>>(),"volatile":self.store.is_none()}),
             )),
+            Command::Receipt {
+                session,
+                request_id,
+            } => {
+                if !id(&request_id) {
+                    return Err(Error::Invalid);
+                }
+                let job = s
+                    .jobs
+                    .iter()
+                    .find(|(_, j)| j.owner == session && j.request_id == request_id)
+                    .map(|(key, j)| view(key, j));
+                Ok(Reply::Json(json!({
+                    "state": if job.is_some() { "accepted" } else { "unconfirmed" },
+                    "job": job,
+                })))
+            }
             Command::Status { session, job_id } => {
                 let j = s
                     .jobs
@@ -719,7 +852,7 @@ impl ImageJobs {
                 s.conversations.retain(|_, t| *t != session);
                 Ok(Reply::Json(json!({"forgotten":true})))
             }
-            Command::Session {} | Command::Open { .. } => unreachable!(),
+            Command::Session {} | Command::Open { .. } | Command::Archived { .. } => unreachable!(),
         }
     }
     fn stage(&self, key: &str, stage: ImageStage) {
@@ -804,9 +937,12 @@ impl ImageJobs {
             request
         };
         let (stage_tx, mut stage_rx) = watch::channel(ImageStage::Preparing);
-        let mut work = self
-            .executor
-            .generate(request.clone(), cancel.clone(), stage_tx);
+        let mut work = self.executor.generate_bound(
+            uuid::Uuid::parse_str(&key).expect("host-created job UUID"),
+            request.clone(),
+            cancel.clone(),
+            stage_tx,
+        );
         let mut stage_open = true;
         let mut draining = false;
         let mut timed_out = false;
@@ -873,7 +1009,7 @@ impl ImageJobs {
             j.artifact = Some(a);
         } else {
             j.phase = match failure {
-                Some(Failure::Blocked) => Phase::Blocked,
+                Some(Failure::Blocked | Failure::MemoryBudget) => Phase::Blocked,
                 Some(Failure::Cancelled) => Phase::Cancelled,
                 _ => Phase::Failed,
             };
@@ -882,6 +1018,7 @@ impl ImageJobs {
             } else {
                 match failure {
                     Some(Failure::Blocked) => Some("permission_or_resources"),
+                    Some(Failure::MemoryBudget) => Some("generation_memory_budget"),
                     Some(Failure::Cancelled) => None,
                     _ => Some("generation_or_png_validation_failed"),
                 }
@@ -893,14 +1030,69 @@ impl ImageJobs {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn archived_view_is_scoped_and_excludes_prompt_tokens_and_artifacts() {
+        let a = uuid::Uuid::new_v4().to_string();
+        let b = uuid::Uuid::new_v4().to_string();
+        let job = uuid::Uuid::new_v4().to_string();
+        let token = "a".repeat(64);
+        let other = "b".repeat(64);
+        let saved = json!({"version":1,"quarantined":true,"sessions":[token,other],
+            "conversations":{(&a):token,(&b):other},
+            "jobs":[{"id":job,"owner":token,"request_id":uuid::Uuid::new_v4().to_string(),
+            "request":request(),"phase":"quarantined","cancel":true,"user_cancel":false,
+            "error":"cleanup_unconfirmed","metadata":null}]});
+        let archive = archived_by_conversation(saved).unwrap();
+        assert_eq!(
+            archive[&a],
+            vec![json!({"job_id":job,"phase":"quarantined"})]
+        );
+        assert!(archive[&b].is_empty());
+    }
     #[tokio::test]
     async fn empty_broker_shutdown_is_portable_and_does_not_dispatch() {
         let (jobs, _, calls) = fixture(false, false, Duration::from_secs(30));
         assert!(jobs.shutdown().await);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
+    #[tokio::test]
+    async fn receipt_is_scoped_and_never_admits_or_replays_a_job() {
+        let (jobs, done, calls) = fixture(false, false, Duration::from_secs(30));
+        let own = session(&jobs);
+        let other = session(&jobs);
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let receipt = |session: &str| {
+            value(jobs.control(Command::Receipt {
+                session: session.into(),
+                request_id: request_id.clone(),
+            }))
+        };
+        assert_eq!(receipt(&own)["state"], "unconfirmed");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let job = submit(&jobs, &own, &request_id);
+        phase(&jobs, &own, &job, "running").await;
+        assert_eq!(receipt(&own)["job"]["job_id"], job);
+        assert_eq!(receipt(&other), json!({"state":"unconfirmed","job":null}));
+        assert_eq!(submit(&jobs, &own, &request_id), job);
+        assert!(matches!(
+            jobs.control(Command::Submit {
+                session: own.clone(),
+                request_id: request_id.clone(),
+                request: ImageRequest {
+                    prompt: "different fixture text".into(),
+                    ..request()
+                },
+            }),
+            Err(Error::Invalid)
+        ));
+        done.notify_one();
+        phase(&jobs, &own, &job, "completed").await;
+        assert_eq!(receipt(&own)["state"], "accepted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn queued_cancel_cannot_remove_a_record_before_its_task_drains() {
         let (j, _, calls) = fixture(false, false, Duration::from_secs(30));
@@ -971,6 +1163,103 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[tokio::test]
+    async fn archived_coordination_does_not_clear_a_persisted_image_quarantine() {
+        use std::os::unix::fs::DirBuilderExt;
+        let root = crate::job_store::tests::directory();
+        let history = root.join("images");
+        let coordination = root.join("coordination");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&history)
+            .unwrap();
+        std::fs::create_dir(&coordination).unwrap();
+        let archive = coordination.join("synthetic-archive");
+        std::fs::create_dir(&archive).unwrap();
+        let markers = [
+            (
+                "native-model.inflight",
+                r#"{"version":1,"operation":"image","cleanup_confirmed":false}"#,
+            ),
+            ("image-cleanup-uncertain.json", r#"{"error":"synthetic"}"#),
+        ];
+        for (name, body) in markers {
+            std::fs::write(coordination.join(name), body).unwrap();
+        }
+
+        let (mut jobs, done, calls) = fixture(true, false, Duration::from_secs(30));
+        ImageJobs::attach_store(&mut jobs, &history).unwrap();
+        let conversation = uuid::Uuid::new_v4().to_string();
+        let s = value(jobs.control(Command::Open {
+            conversation_id: conversation.clone(),
+        }))["session"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let key = submit(&jobs, &s, &request_id);
+        phase(&jobs, &s, &key, "running").await;
+        done.notify_one();
+        phase(&jobs, &s, &key, "quarantined").await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(jobs);
+
+        // Model the output of a successful coordination review without calling
+        // operational recovery or touching the host's own coordination files.
+        for (name, body) in markers {
+            std::fs::rename(coordination.join(name), archive.join(name)).unwrap();
+            assert!(!coordination.join(name).exists());
+            assert_eq!(std::fs::read_to_string(archive.join(name)).unwrap(), body);
+        }
+        let (mut reopened, _, executions) = fixture(false, false, Duration::from_secs(30));
+        ImageJobs::attach_store(&mut reopened, &history).unwrap();
+        let restored = value(reopened.control(Command::Open {
+            conversation_id: conversation,
+        }))["session"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(restored, s);
+        let old = status(&reopened, &s, &key);
+        assert_eq!(old["phase"], "quarantined");
+        assert_eq!(old["request_id"], request_id);
+        assert_eq!(old["artifact_available"], false);
+        assert_eq!(reopened.capabilities()["available"], false);
+        assert_eq!(reopened.capabilities()["quarantined"], true);
+        assert!(matches!(
+            reopened.control(Command::Submit {
+                session: s.clone(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request: request(),
+            }),
+            Err(Error::Unavailable)
+        ));
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+        drop(reopened);
+        for approved in [false, true] {
+            let (mut restored, _, executions) = fixture(false, false, Duration::from_secs(30));
+            let wanted = if approved {
+                uuid::Uuid::parse_str(&key).unwrap()
+            } else {
+                uuid::Uuid::new_v4()
+            };
+            ImageJobs::attach_store_with_review(&mut restored, &history, |job| Ok(job == wanted))
+                .unwrap();
+            let record = status(&restored, &s, &key);
+            assert_eq!(
+                record["phase"],
+                if approved { "failed" } else { "quarantined" }
+            );
+            assert_eq!(record["artifact_available"], false);
+            assert_eq!(restored.capabilities()["available"], approved);
+            if approved {
+                assert_eq!(record["error"], "interrupted_reviewed_no_replay");
+            }
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn interrupted_restart_never_replays_and_storage_failure_never_dispatches() {
         let root = crate::job_store::tests::directory();
@@ -1606,8 +1895,7 @@ mod tests {
             Err(Error::NotReady)
         ));
     }
-    #[tokio::test]
-    async fn actual_decoder_accepts_synthetic_png_and_rejects_corruption_without_models() {
+    pub(crate) fn synthetic_png() -> Vec<u8> {
         fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
             let mut b = (data.len() as u32).to_be_bytes().to_vec();
             b.extend(kind);
@@ -1649,6 +1937,12 @@ mod tests {
         png.extend(chunk(b"IHDR", &h));
         png.extend(chunk(b"IDAT", &z));
         png.extend(chunk(b"IEND", &[]));
+        png
+    }
+
+    #[tokio::test]
+    async fn actual_decoder_accepts_synthetic_png_and_rejects_corruption_without_models() {
+        let mut png = synthetic_png();
         let metadata = native_verify(&png, &request()).unwrap();
         assert_eq!(metadata["width"], 512);
         assert_eq!(metadata["sha256"].as_str().unwrap().len(), 64);

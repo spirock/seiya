@@ -20,6 +20,54 @@ use axum::{
 use http_body_util::BodyExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn desktop_text_page_is_mounted_only_on_normal_local_shell() {
+    for (port, visible) in [(8015, true), (8016, false)] {
+        let host = format!("127.0.0.1:{port}");
+        let (shutdown, _) = watch::channel(false);
+        let (app, bootstrap, home) = application_at(
+            Setup::new(Arc::new(Unsupported), shutdown),
+            host.parse().unwrap(),
+        );
+        let path = |url: &str| reqwest::Url::parse(url).unwrap().path().to_owned();
+        let get = |path: &str, cookie: Option<&str>| {
+            let mut r = Request::get(path).header(header::HOST, &host);
+            if let Some(cookie) = cookie {
+                r = r.header(header::COOKIE, cookie);
+            }
+            app.clone().oneshot(r.body(Body::empty()).unwrap())
+        };
+        let response = get(&path(&bootstrap), None).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let page = format!("{}tools/text", path(&home));
+        assert_eq!(
+            get(&page, None).await.unwrap().status(),
+            if visible {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        );
+        let response = get(&page, Some(cookie)).await.unwrap();
+        if visible {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert!(response
+                .headers()
+                .contains_key(header::CONTENT_SECURITY_POLICY));
+        } else {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+}
+
 #[cfg(not(debug_assertions))]
 #[tokio::test]
 async fn release_does_not_register_direct_test_entry_or_start_test_chat() {
@@ -282,11 +330,90 @@ async fn initial_shell_contains_settings_navigation_not_a_fixed_popup() {
     assert!(html.contains("Configuración de modelos"));
     assert!(html.contains("Configuración general"));
     assert!(html.contains("function seiyaSetupSaved()"));
-    assert!(html.contains("seiyaInitialPhase === 'running'"));
+    assert!(html.contains("v.phase === 'running' && !busy && !seiyaAutoEnterAttempted"));
+    assert!(html.contains("seiyaSetupNavigation.startup(v.phase, startupNotice, retryable,"));
     assert!(html.contains("seiyaAutoEnterAttempted = true"));
     assert!(html.contains("el('setupEnter').click()"));
     assert!(html.contains("el('prompt').disabled = true"));
     assert!(!html.contains("<iframe"));
+}
+
+#[tokio::test]
+async fn startup_retry_only_restarts_an_approved_profile_after_a_clean_failure() {
+    let fake = Arc::new(Fake {
+        saves: AtomicUsize::new(0),
+        starts: AtomicUsize::new(0),
+        stored: true,
+        invalid: false,
+    });
+    let (tx, _) = watch::channel(false);
+    let state = Setup::new(fake.clone(), tx);
+    let _ = application(state.clone());
+    {
+        let mut c = state.control.lock().await;
+        c.phase = "blocked";
+        c.error = Some("cleanup_unconfirmed".into());
+        c.stop = Some(watch::channel(false).0);
+    }
+    assert_eq!(diagnosis(State(state.clone())).await.0["retryable"], false);
+    assert_eq!(retry_saved_host(State(state.clone())).await.status(), 409);
+    assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+    {
+        let mut c = state.control.lock().await;
+        c.error = Some("native_model_pending_operator_review_required".into());
+        c.stop = None;
+    }
+    assert_eq!(diagnosis(State(state.clone())).await.0["retryable"], false);
+    assert_eq!(retry_saved_host(State(state.clone())).await.status(), 409);
+    {
+        let mut c = state.control.lock().await;
+        c.error = Some("shared_lease_busy".into());
+    }
+    assert_eq!(diagnosis(State(state.clone())).await.0["retryable"], true);
+    assert_eq!(retry_saved_host(State(state.clone())).await.status(), 202);
+    assert_eq!(retry_saved_host(State(state.clone())).await.status(), 409);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.control.lock().await.phase != "running" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.saves.load(Ordering::SeqCst), 0);
+    assert!(state.control.lock().await.error.is_none());
+    let _ = stop(State(state)).await;
+}
+
+#[test]
+fn startup_diagnosis_does_not_infer_disk_or_memory_from_a_generic_block() {
+    assert!(startup_reason("image_preflight:Blocked").contains("No se conoce"));
+    assert!(startup_reason("gemma_web_disk_reserve").contains("4 GiB"));
+    assert!(!startup_reason("unknown:private_data").contains("private_data"));
+}
+
+#[tokio::test]
+#[ignore = "requires Node and Playwright; browser uses only mocked routes"]
+async fn playwright_startup_shell() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let Html(html) = page().await;
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/ui_ss4_startup.cjs");
+    let mut child = Command::new("node")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(html.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
 }
 
 #[tokio::test]
@@ -625,7 +752,18 @@ async fn inert_shell_preserves_styles_and_requires_auth_before_side_effects() {
             .status(),
         403
     );
-    let r = call(&app, &prefix, &cookie, "", None).await;
+    let settings = if cfg!(target_os = "macos") {
+        let r = call(&app, &prefix, &cookie, "", None).await;
+        assert_eq!(r.status(), 200);
+        let html =
+            String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(html.contains("seiyaSendOllama(payload, stopWorking)"));
+        assert!(!html.contains("Gestor de modelos por roles"));
+        format!("{prefix}settings")
+    } else {
+        prefix.clone()
+    };
+    let r = call(&app, &settings, &cookie, "", None).await;
     assert_eq!(r.status(), 200);
     let html =
         String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();

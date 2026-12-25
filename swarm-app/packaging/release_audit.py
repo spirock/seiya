@@ -8,8 +8,8 @@ import sys
 
 
 EXPECTED = {
-    "macos-dmg": re.compile(r"Seiya-Rust-(\d+\.\d+\.\d+)-arm64\.dmg", re.ASCII),
-    "macos-pkg": re.compile(r"Seiya-Rust-(\d+\.\d+\.\d+)-arm64\.pkg", re.ASCII),
+    "macos-dmg": re.compile(r"Seiya-(?:Rust-)?(\d+\.\d+\.\d+)-arm64\.dmg", re.ASCII),
+    "macos-pkg": re.compile(r"Seiya-(?:Rust-)?(\d+\.\d+\.\d+)-arm64\.pkg", re.ASCII),
     "linux-deb": re.compile(r"seiya-rust-experimental_(\d+\.\d+\.\d+)_amd64\.deb", re.ASCII),
     "windows-zip": re.compile(r"Seiya-Rust-(\d+\.\d+\.\d+)-windows-x64\.zip", re.ASCII),
     "windows-setup": re.compile(r"Seiya-Rust-(\d+\.\d+\.\d+)-windows-x64-setup\.exe", re.ASCII),

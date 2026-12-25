@@ -45,7 +45,7 @@ let code=fs.readFileSync(path.join(__dirname,'../seiya/ui.html'),'utf8').split('
 code=code.replace('jobsEnabled=data.jobs?.enabled===true;','jobsEnabled=data.jobs?.enabled===true;seiyaImageCapabilities(data.images);');
 code+='\n'+fs.readFileSync(path.join(__dirname,'../../crates/seiya-server/src/image_jobs_ui.js'),'utf8');vm.runInContext(code,ctx);
 const tick=()=>new Promise(r=>setImmediate(r));const run=expr=>vm.runInContext(expr,ctx);
-function find(root,text){if(root.tag==='button'&&root.textContent===text)return root;for(const c of root.children||[]){const found=find(c,text);if(found)return found;}}
+ function find(root,text){if(['button','a'].includes(root.tag)&&root.textContent===text)return root;for(const c of root.children||[]){const found=find(c,text);if(found)return found;}}
 function imageCalls(op){return calls.filter(c=>c.route==='/api/images/v1'&&JSON.parse(c.options.body).operation===op);}
 async function start(text){imageAvailable=true;ctx.seiyaImageCapabilities({available:true});ctx.seiyaSetImageMode(true);get('prompt').value=text;await get('form').fire('submit');}
 (async()=>{
@@ -57,7 +57,9 @@ async function start(text){imageAvailable=true;ctx.seiyaImageCapabilities({avail
  await find(run('seiyaImagePanel'),'Cancelar imagen').click();assert.match(run('seiyaImagePanel.textContent'),/esperando confirmación/);assert.equal(imageCalls('artifact').length,0);
  current.phase='cancelled';await ctx.seiyaRefreshImages();assert.match(run('seiyaImagePanel.textContent'),/Cancelada/);
  await start('synthetic completed image');current.phase='completed';current.artifact_available=true;await ctx.seiyaRefreshImages();
- await find(run('seiyaImagePanel'),'Ver imagen').click();assert.equal(blobCount,1);await find(run('seiyaImagePanel'),'Descargar PNG').click();assert.deepEqual(downloads,[{name:'seiya-image.png',url:'blob:fixture-1'}]);
+  await tick();assert.equal(blobCount,1);assert.equal(find(run('seiyaImagePanel'),'Ver imagen'),undefined);
+  const download=find(run('seiyaImagePanel'),'Descargar PNG');assert.equal(download.style.position,'absolute');assert.ok(download.parent.children.some(node=>node.tag==='img'&&node.src===download.href));
+  download.click();assert.deepEqual(downloads,[{name:'seiya-image.png',url:'blob:fixture-1'}]);assert.equal(imageCalls('artifact').length,1);
  assert.equal(imageCalls('artifact')[0].options.headers.Authorization,'Bearer NEVER_STORE_IMAGE_KEY');const history=stored.get('seiya.chats.v1');assert.ok(!history.includes(sent.session));assert.ok(!history.includes('NEVER_STORE_IMAGE_KEY'));assert.ok(!history.includes('blob:fixture'));
  await start('image before deletion');current.phase='running';await ctx.seiyaRefreshImages();const before=run('activeId');await get('deleteChat').fire('click');assert.equal(run('activeId'),before);assert.match(get('status').textContent,/Chat conservado/);
  current.phase='cancelled';await get('deleteChat').fire('click');assert.notEqual(run('activeId'),before);assert.deepEqual(revoked,['blob:fixture-1']);

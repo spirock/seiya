@@ -42,9 +42,12 @@ pub(crate) fn recovery_blocked() -> bool {
             .map(std::path::PathBuf::from)
             .map(|home| home.join("Library/Application Support/Seiya/coordination"))
             .map(|dir| {
-                dir.join(seiya_observe::image::coordination::NATIVE_INFLIGHT)
-                    .symlink_metadata()
-                    .is_ok()
+                use seiya_observe::image::coordination::{
+                    IMAGE_RECOVERY_CHECKPOINT, NATIVE_INFLIGHT,
+                };
+                [NATIVE_INFLIGHT, IMAGE_RECOVERY_CHECKPOINT]
+                    .iter()
+                    .any(|name| dir.join(name).symlink_metadata().is_ok())
             })
             .unwrap_or(false)
     }

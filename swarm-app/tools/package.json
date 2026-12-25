@@ -1,0 +1,10 @@
+{
+  "name": "seiya-tools",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "@opencode/sdk": "2.4.5",
+    "@vscode/ripgrep-darwin-arm64": "1.18.0",
+    "bun": "1.4.5"
+  }
+}

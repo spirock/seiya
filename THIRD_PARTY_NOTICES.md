@@ -42,7 +42,88 @@ distribución. Esta comprobación de metadata no sustituye esa auditoría.
 - `curl` del sistema para la búsqueda web del prototipo.
 - OpenCode es un cliente externo; no se ha copiado su implementación de tools.
 
+## Código de Rune incluido
+
+Seiya reutiliza `crates/rune-kit/src/diff/myers.rs` y sus pruebas
+`myers_tests.rs` de [Rune, revisión `6f0df42`](https://github.com/anomalyco/rune/tree/6f0df42b84991341134f5dea59aad0ac73bd59ac/crates/rune-kit/src/diff),
+la revisión de `rune-kit` fijada por OpenCode Rune en `ce1cff2`. Se copia
+el algoritmo de comparación, sin importar la interfaz Rune ni invocar un
+servidor OpenCode. Las copias están en
+`crates/seiya-server/src/tools/rune_diff/`; se omitió la prueba que depende
+del módulo separado de resaltado por palabras.
+
+```text
+MIT License
+
+Copyright (c) 2026 Anomaly
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Terminal de escritorio
+
+Archivos de distribución de `@xterm/xterm` 6.0.0 y `@xterm/addon-fit`
+0.11.0 se sirven localmente desde `crates/seiya-server/src/tools/vendor/xterm/`.
+`portable-pty` 0.9.0 (WezTerm) proporciona la PTY nativa.
+
+```text
+MIT License
+
+xterm.js:
+Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
+Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com)
+Copyright (c) 2012-2013, Christopher Jeffrey (https://github.com/chjj/)
+
+addon-fit:
+Copyright (c) 2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
+
+portable-pty:
+Copyright (c) 2018 Wez Furlong
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 Las licencias de pesos y runtimes son independientes. Antes de empaquetar un
 modelo, runtime, framework de UI o código de terceros, verificar la licencia
 exacta, redistribución, atribución, recursos y dependencias de la versión elegida.
 Este archivo no certifica compatibilidad legal de componentes aún no elegidos.
+## Seiya Tools para macOS ARM64
+
+El motor opcional `Contents/Resources/tools/seiya-tools` integra OpenCode
+SDK/Core 2.4.5 y el runtime Bun 1.4.5. `rg`, de
+`@vscode/ripgrep-darwin-arm64` 1.18.0, se incluye junto al motor.
+El directorio incluye `LICENSES.txt` con los avisos de OpenCode, Bun,
+ripgrep y las dependencias de la compilación. Las versiones y sus
+integridades están en `swarm-app/tools/package-lock.json`.

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#181818">
+  <title>Solo chat con Ollama · Seiya</title>
+  <link rel="stylesheet" href="chat.css">
+  <script src="chat.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <a href="../">Configuración de Seiya</a>
+    <h1>Solo chat con Ollama</h1>
+  </header>
+  <section id="history" aria-label="Conversación"></section>
+  <div class="composer-area">
+    <p id="status" role="status"></p>
+    <button id="activate" type="button" hidden>Detener el modo con imágenes y habilitar solo chat</button>
+    <form id="chat">
+      <textarea id="prompt" name="message" aria-label="Mensaje" placeholder="Escribe un mensaje…" rows="2" maxlength="16000" autocomplete="off" required></textarea>
+      <div class="controls">
+        <details class="actions">
+          <summary aria-label="Acciones del chat"><span aria-hidden="true">+</span></summary>
+          <div class="menu">
+            <button id="refresh" type="button">Actualizar modelos</button>
+            <button id="new" type="button" disabled>Nueva conversación</button>
+            <p>Solo texto. Esta conversación dura hasta que cierres o recargues la pestaña.</p>
+          </div>
+        </details>
+        <select id="models" name="model" aria-label="Modelo del chat" translate="no" disabled></select>
+        <button id="send" type="submit" aria-label="Enviar" disabled><span aria-hidden="true">↑</span></button>
+      </div>
+    </form>
+  </div>
+</main>
+</body>
+</html>

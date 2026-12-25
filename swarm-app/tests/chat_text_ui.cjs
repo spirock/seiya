@@ -18,7 +18,7 @@ function browser(initial,images=false){
  const context={document:{getElementById:get,createElement:()=>new Element(),createTextNode:t=>{const e=new Element();e.textContent=t;return e;},querySelectorAll:()=>[]},crypto:{randomUUID},Date,URL,TextEncoder,AbortController,setTimeout,clearTimeout,setInterval:()=>1,clearInterval:()=>{},confirm:()=>true,
  localStorage:{getItem:k=>stored.get(k)||null,setItem:(k,v)=>stored.set(k,v)},
  fetch:async(route,options)=>{
-  if(route==='/health')return{ok:true,json:async()=>({})};
+  if(route==='/health')return{ok:true,json:async()=>({status:'ok'})};
   assert.equal(route,'/api/chat');calls.push(JSON.parse(options.body));
   if(result==='network-fail')throw Error('synthetic connection lost');
   if(result==='hold')await new Promise(r=>release=r);
@@ -36,7 +36,9 @@ function browser(initial,images=false){
  return{context,get,stored,calls,run:s=>vm.runInContext(s,context),reply:(v,s=200,n=false)=>{result=v;status=s;nonJson=n;},release:()=>release(),send:async text=>{get('prompt').value=text;await get('form').onsubmit({preventDefault(){}});}};
 }
 (async()=>{
- let b=browser();await b.send('hello');assert.equal(b.calls.length,1);assert.equal(b.run('messages.length'),2);assert.match(b.get('history').textContent,/Synthetic answer/);
+  let b=browser();await b.send('hello');assert.equal(b.calls.length,1);assert.equal(b.run('messages.length'),2);assert.match(b.get('history').textContent,/Synthetic answer/);
+  assert.equal(b.run("seiyaOllamaTiming({runtime_start_ms:700,model_load_ms:1500,generation_ms:500,runtime_cleanup_ms:100,prompt_eval_ms:'invalid'})"),' · Inicio de Ollama: 0.70 s · Carga: 1.50 s · Generación: 0.50 s · Cierre: 0.10 s');
+  assert.equal(b.run("seiyaOllamaTiming({generation_ms:-1,model_load_ms:Infinity})"),'');
  b.reply({choices:[{message:{role:'assistant',content:'No timer'}}]});await b.send('again');assert.equal(b.run('messages.length'),4);assert.match(b.get('status').textContent,/— s/);assert.doesNotMatch(b.get('status').textContent,/Error/);
  for(const bad of [null,{}, {choices:[]},{choices:[{message:{role:'user',content:'wrong'}}]},{choices:[{message:{role:'assistant',content:' '}}]}, {...success(),web:{sources:{}}},{...success(),web:{reads:[null]}},{...success(),jobs:{jobs:[{}]}},{choices:[{message:{role:'assistant',content:'not executed',tool_calls:[{}]}}]},{choices:[{message:{role:'assistant',content:'invalid calls',tool_calls:{}}}]}]){
   b=browser();b.reply(bad);await b.send('keep me');assert.equal(b.run('messages.length'),0);assert.equal(b.get('history').textContent,'');assert.equal(b.get('prompt').value,'keep me');assert.match(b.get('status').textContent,/Error/);assert.equal(b.calls.length,1);

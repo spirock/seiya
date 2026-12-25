@@ -98,6 +98,43 @@ pub(super) fn argv_for(
     a.push(output.as_os_str().to_owned());
     a
 }
+pub(super) fn job_argv(
+    binary: &Path,
+    assets: &Path,
+    output: &Path,
+    request: &ImageRequest,
+    experimental_mmap: bool,
+) -> Vec<std::ffi::OsString> {
+    let mut args = argv_for(binary, assets, output, request);
+    if experimental_mmap {
+        args.insert(1, "--mmap".into());
+    }
+    args
+}
+
+#[cfg(test)]
+#[test]
+fn experimental_weight_loading_changes_only_the_mmap_flag() {
+    let request = ImageRequest {
+        prompt: "synthetic cube".into(),
+        width: 512,
+        height: 512,
+        seed: 42,
+    };
+    let args = |experimental| {
+        job_argv(
+            Path::new("/bin/sd-cli"),
+            Path::new("/assets"),
+            Path::new("/run/image.png"),
+            &request,
+            experimental,
+        )
+    };
+    let mut candidate = args(true);
+    assert_eq!(candidate.remove(1), "--mmap");
+    assert_eq!(candidate, args(false));
+    assert!(args(false).iter().all(|arg| arg != "--mmap"));
+}
 fn read(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     let m = fs::symlink_metadata(path).map_err(|_| "artifact_metadata")?;
     if !m.is_file() || m.file_type().is_symlink() || m.len() > cap {

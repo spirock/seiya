@@ -1,4 +1,13 @@
 // PreparedWeb text completion boundary. Never render an unvalidated response.
+function seiyaOllamaTiming(timing){
+ if(!timing||typeof timing!=='object'||Array.isArray(timing))return '';
+ const parts=[];
+ for(const [key,label] of [['runtime_start_ms','Inicio de Ollama'],['model_load_ms','Carga'],['prompt_eval_ms','Contexto'],['generation_ms','Generación'],['runtime_cleanup_ms','Cierre']]){
+  const ms=timing[key];
+  if(typeof ms==='number'&&Number.isFinite(ms)&&ms>=0&&ms<=300000)parts.push(`${label}: ${(ms/1000).toFixed(2)} s`);
+ }
+ return parts.length?' · '+parts.join(' · '):'';
+}
 const seiyaTextFetch=seiyaChatFetch;
 seiyaChatFetch=async function(headers,payload){
  let response;

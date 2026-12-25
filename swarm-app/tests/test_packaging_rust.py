@@ -100,7 +100,8 @@ class RustPackagingTests(unittest.TestCase):
                 for dest, name in mapping.items():
                     self.assertEqual((stage / dest).read_bytes(), build.icon_asset(name))
                 if mac:
-                    plist = plistlib.loads((stage / 'Applications/Seiya Rust.app/Contents/Info.plist').read_bytes())
+                    plist = plistlib.loads((stage / 'Applications/Seiya Desktop.app/Contents/Info.plist').read_bytes())
+                    self.assertEqual(plist['CFBundleName'], 'Seiya')
                     self.assertEqual(plist['CFBundleIconFile'], 'seiya.icns')
                 else:
                     self.assertIn('Icon=seiya\n', (stage / 'usr/share/applications/seiya-rust.desktop').read_text())
@@ -114,13 +115,13 @@ class RustPackagingTests(unittest.TestCase):
                 if argv[0]=='/usr/bin/xattr':return
                 self.assertEqual(argv[:2],['hdiutil','create'])
                 folder=Path(argv[argv.index('-srcfolder')+1])
-                self.assertEqual({p.name for p in folder.iterdir()},{'Seiya Rust.app','Applications','README.md','SHA256SUMS'})
+                self.assertEqual({p.name for p in folder.iterdir()},{'Seiya Desktop.app','Applications','README.md','SHA256SUMS'})
                 self.assertTrue((folder/'Applications').is_symlink());self.assertEqual((folder/'Applications').readlink(),Path('/Applications'))
-                self.assertEqual((folder/'Seiya Rust.app/Contents/MacOS/seiya-desktop').read_bytes(),(source/'seiya-desktop').read_bytes())
+                self.assertEqual((folder/'Seiya Desktop.app/Contents/MacOS/seiya-desktop').read_bytes(),(source/'seiya-desktop').read_bytes())
                 self.assertFalse(any(p.suffix=='.pkg' for p in folder.rglob('*')))
                 for line in (folder/'SHA256SUMS').read_text().splitlines():
                     digest,name=line.split('  ',1);self.assertFalse((folder/name).is_symlink());self.assertEqual(hashlib.sha256((folder/name).read_bytes()).hexdigest(),digest)
-                self.assertIn('Drag Seiya Rust.app',(folder/'README.md').read_text())
+                self.assertIn('Drag Seiya Desktop.app',(folder/'README.md').read_text())
                 shutil.copytree(folder,root/'mounted-fixture',symlinks=True)
                 output.write_bytes(b'synthetic dmg')
             with mock.patch.object(build.shutil,'which',return_value='/usr/bin/hdiutil'),mock.patch.object(build.subprocess,'run',side_effect=command):
@@ -176,7 +177,7 @@ class RustPackagingTests(unittest.TestCase):
             source = binaries(root / 'bin', mac=True, arch='arm64')
             stage = root / 'stage'
             build.rust_stage(stage, source, True, 'arm64')
-            app = stage / 'Applications/Seiya Rust.app/Contents'
+            app = stage / 'Applications/Seiya Desktop.app/Contents'
             plist = plistlib.loads((app / 'Info.plist').read_bytes())
             self.assertEqual(plist['CFBundleIdentifier'], 'local.seiya.rust.experimental')
             self.assertFalse((stage / 'Applications/Seiya.app').exists())
@@ -221,7 +222,7 @@ class RustPackagingTests(unittest.TestCase):
                 self.assertNotIn('installer', command)
                 if command[0] == 'pkgbuild':
                     staged = Path(command[command.index('--root') + 1])
-                    self.assertTrue((staged / 'Applications/Seiya Rust.app/Contents/MacOS/seiya-desktop').is_file())
+                    self.assertTrue((staged / 'Applications/Seiya Desktop.app/Contents/MacOS/seiya-desktop').is_file())
                     self.assertEqual(command[command.index('--identifier') + 1], 'local.seiya.rust.experimental')
                     self.assertNotIn('--scripts', command)
             with mock.patch.object(build.shutil, 'which', return_value='/usr/bin/pkgbuild'), mock.patch.object(build.subprocess, 'run', side_effect=run):

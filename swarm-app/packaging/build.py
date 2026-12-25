@@ -40,7 +40,7 @@ def icon_asset(name):
 
 def rust_icons(mac):
     if mac:
-        return {'Applications/Seiya Rust.app/Contents/Resources/seiya.icns': 'seiya.icns'}
+        return {'Applications/Seiya Desktop.app/Contents/Resources/seiya.icns': 'seiya.icns'}
     return {f'usr/share/icons/hicolor/{size}x{size}/apps/seiya.png': f'seiya-{size}.png'
             for size in ICON_SIZES}
 
@@ -212,19 +212,21 @@ def compiled_runtime_identity(binary):
     return identity
 
 
-def rust_stage(root, binaries, mac, arch, libc_min=None, revision=None, image_runtime=None, image_runtime_sha256=None):
+def rust_stage(root, binaries, mac, arch, libc_min=None, revision=None, image_runtime=None, image_runtime_sha256=None, tools_dir=None):
     if revision is not None and not re.fullmatch(r'[0-9a-f]{40}', revision):
         raise SystemExit('Revision must be an explicit full Git SHA, or omitted.')
     selected = {name: binaries / name for name in ('seiya-desktop', 'seiya-server')}
     for file in selected.values():
         rust_binary(file, mac, arch)
     if mac:
-        app = '/Applications/Seiya Rust.app/Contents/'
+        app = '/Applications/Seiya Desktop.app/Contents/'
         lib, doc = app + 'MacOS/', app + 'Resources/'
     else:
         lib, doc = '/usr/lib/seiya-rust/bin/', '/usr/share/doc/seiya-rust-experimental/'
     if image_runtime is not None and (not mac or arch != 'arm64'):
         raise SystemExit('The image runtime is supported only for macOS ARM64.')
+    if tools_dir is not None and (not mac or arch != 'arm64'):
+        raise SystemExit('Seiya Tools is supported only for macOS ARM64.')
     info = {'version': RUST_VERSION, 'implementation': 'rust-experimental', 'platform': 'macos' if mac else 'linux',
             'arch': arch, 'revision': revision, 'libc_min': libc_min, 'binaries': {}}
     for name, source in selected.items():
@@ -252,6 +254,9 @@ def rust_stage(root, binaries, mac, arch, libc_min=None, revision=None, image_ru
         write(root, doc + 'sdcpp/build-evidence.json',
               json.dumps({'binary_sha256': digest, 'exit_code': 0}) + '\n')
         info['image_runtime_sha256'] = digest
+    if tools_dir is not None:
+        import tools_runtime
+        info['tools'] = tools_runtime.stage(tools_dir, root / doc.lstrip('/') / 'tools', rust_binary)
     for source, dest in [('docs/PAQUETES_PRUEBA.md', 'README.md'), ('docs/APP_RUST.md', 'APP_RUST.md'), ('docs/PARIDAD_RUST.md', 'PARIDAD_RUST.md'), ('docs/BACKENDS_LOCALES.md', 'BACKENDS_LOCALES.md'),
                          ('docs/ICONOS_APP.md', 'ICONOS_APP.md'),
                          ('docs/IMAGENES_DESDE_CHAT.md', 'IMAGENES_DESDE_CHAT.md'),
@@ -269,11 +274,12 @@ def rust_stage(root, binaries, mac, arch, libc_min=None, revision=None, image_ru
     write(root, doc + 'BUILD-INFO.json', json.dumps(info, indent=2) + '\n')
     binary = lib + 'seiya-desktop'
     prefix = '/usr/local/bin/' if mac else '/usr/bin/'
-    for command, target in [('seiya-rust', binary), ('seiya-rust-server', lib + 'seiya-server')]:
+    commands = ('seiya-desktop', 'seiya-server') if mac else ('seiya-rust', 'seiya-rust-server')
+    for command, target in zip(commands, (binary, lib + 'seiya-server')):
         write(root, prefix + command, f'#!/bin/sh\nexec "{target}" "$@"\n', 0o755)
     if mac:
         write(root, app + 'Info.plist', plistlib.dumps({
-            'CFBundleIdentifier': 'local.seiya.rust.experimental', 'CFBundleName': 'Seiya Rust',
+            'CFBundleIdentifier': 'local.seiya.rust.experimental', 'CFBundleName': 'Seiya',
             'CFBundleExecutable': 'Seiya', 'CFBundlePackageType': 'APPL',
             'CFBundleIconFile': 'seiya.icns',
             'CFBundleShortVersionString': RUST_VERSION, 'CFBundleVersion': RUST_VERSION,
@@ -301,7 +307,7 @@ Categories=Development;
 
 def verify_rust_stage(root, mac, arch):
     """Allowlist and hashes for an extracted payload; no installer/binary execution."""
-    app = 'Applications/Seiya Rust.app/Contents/'
+    app = 'Applications/Seiya Desktop.app/Contents/'
     lib = app + 'MacOS/' if mac else 'usr/lib/seiya-rust/bin/'
     doc = app + 'Resources/' if mac else 'usr/share/doc/seiya-rust-experimental/'
     prefix = 'usr/local/bin/' if mac else 'usr/bin/'
@@ -309,13 +315,20 @@ def verify_rust_stage(root, mac, arch):
     expected.update(doc + n for n in ('README.md', 'APP_RUST.md', 'PARIDAD_RUST.md', 'BACKENDS_LOCALES.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'desktop.example.json', 'local-models.example.json', 'LOCAL_MODELS.md', 'BUILD-INFO.json'))
     expected.update(doc+n for n in ('IMAGENES_DESDE_CHAT.md','RESIDENCIA_NATIVA.md','PRUEBA_INSTALADOR.md','CHAT_TEXTO.md','desktop-chat-images.example.json','local-models-images.example.json'))
     expected.add(doc + 'ICONOS_APP.md')
-    expected.update(prefix + n for n in ('seiya-rust', 'seiya-rust-server'))
+    commands = ('seiya-desktop', 'seiya-server') if mac else ('seiya-rust', 'seiya-rust-server')
+    expected.update(prefix + n for n in commands)
     expected.update(rust_icons(mac))
     if mac:
         expected.update((app + 'Info.plist', app + 'MacOS/Seiya', app + 'Resources/Seiya.command'))
     else:
         expected.add('usr/share/applications/seiya-rust.desktop')
     info = json.loads((root / doc / 'BUILD-INFO.json').read_text())
+    if 'tools' in info:
+        if not mac or arch != 'arm64':
+            raise SystemExit('Unexpected Seiya Tools target.')
+        import tools_runtime
+        tools_runtime.verify(root / doc / 'tools', info['tools'], rust_binary)
+        expected.update(doc + 'tools/' + name for name in tools_runtime.FILES)
     if 'image_runtime_sha256' in info:
         if not mac or arch != 'arm64':
             raise SystemExit('Unexpected image runtime target.')
@@ -373,12 +386,12 @@ Description: Experimental Rust CLI and local API for Seiya
         deb_archive(output, root, control)
 
 
-def rust_pkg(output, binaries, arch, revision=None, image_runtime=None, image_runtime_sha256=None):
+def rust_pkg(output, binaries, arch, revision=None, image_runtime=None, image_runtime_sha256=None, tools_dir=None):
     if not shutil.which('pkgbuild'):
         raise SystemExit('Build macOS packages on macOS with pkgbuild installed.')
     with tempfile.TemporaryDirectory(prefix='seiya-rust-pkg-') as tmp:
         root = Path(tmp) / 'root'
-        rust_stage(root, binaries, True, arch, revision=revision, image_runtime=image_runtime, image_runtime_sha256=image_runtime_sha256)
+        rust_stage(root, binaries, True, arch, revision=revision, image_runtime=image_runtime, image_runtime_sha256=image_runtime_sha256, tools_dir=tools_dir)
         subprocess.run(['/usr/bin/xattr', '-cr', str(root)], check=True)
         subprocess.run(['pkgbuild', '--root', str(root), '--identifier', 'local.seiya.rust.experimental',
                         '--version', RUST_VERSION, '--install-location', '/', '--ownership', 'recommended',
@@ -420,22 +433,23 @@ def dmg(output, package, volume=None):
                        check=True)
 
 
-def rust_dmg(output, binaries, arch, revision=None, image_runtime=None, image_runtime_sha256=None):
+def rust_dmg(output, binaries, arch, revision=None, image_runtime=None, image_runtime_sha256=None, tools_dir=None):
     """Finder-style app distribution. PKG/CLI wrappers are separate outputs."""
     if not shutil.which('hdiutil'):
         raise SystemExit('Build disk images on macOS with hdiutil installed.')
     with tempfile.TemporaryDirectory(prefix='seiya-app-dmg-') as tmp:
         staged = Path(tmp) / 'payload'
-        rust_stage(staged, binaries, True, arch, revision=revision, image_runtime=image_runtime, image_runtime_sha256=image_runtime_sha256)
+        rust_stage(staged, binaries, True, arch, revision=revision, image_runtime=image_runtime, image_runtime_sha256=image_runtime_sha256, tools_dir=tools_dir)
         root = Path(tmp) / 'Seiya'
         root.mkdir()
-        shutil.copytree(staged / 'Applications/Seiya Rust.app', root / 'Seiya Rust.app')
+        shutil.copytree(staged / 'Applications/Seiya Desktop.app', root / 'Seiya Desktop.app')
         (root / 'Applications').symlink_to('/Applications', target_is_directory=True)
         (root / 'README.md').write_text(
-            'Seiya Rust · macOS\n\n'
-            'Drag Seiya Rust.app to Applications. Do not drag the DMG file.\n'
-            'Arrastra Seiya Rust.app a Aplicaciones; no el archivo DMG.\n\n'
-            'Open the app from Applications, then review its web setup.\n' +
+            'Seiya · macOS\n\n'
+            'Drag Seiya Desktop.app to Applications. Do not drag the DMG file.\n'
+            'Arrastra Seiya Desktop.app a Aplicaciones; no el archivo DMG.\n\n'
+            'Close the previous app before opening Seiya Desktop.app. Keep the older bundle for rollback.\n'
+            'Cierra la app anterior antes de abrir Seiya Desktop.app. Conserva la anterior para volver atrás.\n\n' +
             ('No models are included or downloaded automatically. An image engine is included.\n'
              if image_runtime else 'No models or engines are included or downloaded automatically.\n')
             +
@@ -446,8 +460,8 @@ def rust_dmg(output, binaries, arch, revision=None, image_runtime=None, image_ru
             f'{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.relative_to(root).as_posix()}\n'
             for file in sorted(root.rglob('*')) if file.is_file() and not file.is_symlink())
         (root / 'SHA256SUMS').write_text(manifest, encoding='utf-8')
-        subprocess.run(['/usr/bin/xattr', '-cr', str(root / 'Seiya Rust.app')], check=True)
-        subprocess.run(['hdiutil', 'create', '-volname', f'Seiya-Rust-{RUST_VERSION}-{arch}',
+        subprocess.run(['/usr/bin/xattr', '-cr', str(root / 'Seiya Desktop.app')], check=True)
+        subprocess.run(['hdiutil', 'create', '-volname', f'Seiya-{RUST_VERSION}-{arch}',
                         '-srcfolder', str(root), '-format', 'UDZO', '-ov', str(output)], check=True,
                        env={**os.environ, 'COPYFILE_DISABLE': '1'})
 
@@ -463,6 +477,7 @@ def main():
     p.add_argument('--revision', help='Explicit source snapshot full Git SHA (optional)')
     p.add_argument('--image-runtime', type=Path, help='Reviewed pinned macOS ARM64 sd-cli to include (optional)')
     p.add_argument('--image-runtime-sha256', help='Explicit reviewed SHA256 used when compiling Seiya')
+    p.add_argument('--tools-dir', type=Path, help='Pinned Seiya Tools build output for macOS ARM64')
     args = p.parse_args()
     if args.implementation == 'rust' and (not args.bin_dir or not args.arch or args.target == 'all'):
         p.error('Rust requires --bin-dir, --arch and a specific target: deb, mac or dmg (not all).')
@@ -470,6 +485,8 @@ def main():
         p.error('--image-runtime requires Rust macOS ARM64 packaging.')
     if bool(args.image_runtime) != bool(args.image_runtime_sha256):
         p.error('--image-runtime and --image-runtime-sha256 must be supplied together.')
+    if args.tools_dir and (args.implementation != 'rust' or args.target not in ('mac', 'dmg') or args.arch != 'arm64'):
+        p.error('--tools-dir requires Rust macOS ARM64 packaging.')
     args.output.mkdir(parents=True, exist_ok=True)
     built = []
     if args.implementation == 'rust':
@@ -477,12 +494,12 @@ def main():
             output = args.output.resolve() / f'seiya-rust-experimental_{RUST_VERSION}_{args.arch}.deb'
             rust_deb(output, args.bin_dir, args.arch, args.libc_min, args.revision)
         else:
-            output = args.output.resolve() / f'Seiya-Rust-{RUST_VERSION}-{args.arch}.pkg'
-            rust_pkg(output, args.bin_dir, args.arch, args.revision, args.image_runtime, args.image_runtime_sha256)
+            output = args.output.resolve() / f'Seiya-{RUST_VERSION}-{args.arch}.pkg'
+            rust_pkg(output, args.bin_dir, args.arch, args.revision, args.image_runtime, args.image_runtime_sha256, args.tools_dir)
         built.append(output)
         if args.target == 'dmg':
-            image = args.output.resolve() / f'Seiya-Rust-{RUST_VERSION}-{args.arch}.dmg'
-            rust_dmg(image, args.bin_dir, args.arch, args.revision, args.image_runtime, args.image_runtime_sha256)
+            image = args.output.resolve() / f'Seiya-{RUST_VERSION}-{args.arch}.dmg'
+            rust_dmg(image, args.bin_dir, args.arch, args.revision, args.image_runtime, args.image_runtime_sha256, args.tools_dir)
             built.append(image)
     else:
         built = legacy_packages(args)

@@ -22,7 +22,7 @@ function browser(stored=new Map(),brokers=new Map()){
  localStorage:{getItem:k=>stored.get(k)||null,setItem:(k,v)=>{if(quota)throw Error('synthetic quota');stored.set(k,v);}},
  fetch:async(route,options)=>{
   const frame=options?.body?JSON.parse(options.body):null;calls.push({route,frame});
-  if(route==='/health')return ok({jobs:{enabled:false},images:{configured:true,available:true,volatile:false}});
+  if(route==='/health')return ok({status:'ok',jobs:{enabled:false},images:{configured:true,available:true,volatile:false}});
   if(route==='/api/chat'){
    const o=[...brokers.values()].find(o=>o.session===frame.image_session);assert.ok(o);
    let job=o.jobs.find(j=>j.request_id===frame.image_request_id);
@@ -64,9 +64,9 @@ const writes=b=>b.calls.filter(c=>['submit','forget'].includes(c.frame?.operatio
  await b.run('seiyaRecoverChatImage.onclick()');assert.equal(chats(b),1);assert.equal(b.generated(),1);assert.equal(b.run('activeChat().chatImagePending'),undefined);assert.equal(b.get('prompt').value,'');assert.match(b.get('status').textContent,/recuperado sin reenviar/);
  // Running is not completed: no PNG fetch, forgetting or deletion.
  assert.equal(b.blobs(),0);await b.get('deleteChat').click();await settle();assert.equal(b.run('activeId'),id);assert.equal(writes(b),0);assert.equal(b.owner(id).jobs[0].phase,'cancelling');
- b.owner(id).jobs[0].phase='completed';b.owner(id).jobs[0].artifact_available=true;await b.context.seiyaRefreshImages();const view=button(b.run('seiyaImagePanel'),'Ver imagen');assert.ok(view);await view.click();assert.equal(b.blobs(),1);assert.equal(b.generated(),1);
+  b.owner(id).jobs[0].phase='completed';b.owner(id).jobs[0].artifact_available=true;await b.context.seiyaRefreshImages();await settle();assert.ok(!button(b.run('seiyaImagePanel'),'Ver imagen'));assert.equal(b.blobs(),1);assert.equal(b.generated(),1);
  assert.ok(!b.stored.get('seiya.chats.v1').includes('blob:'));for(const o of b.brokers.values())assert.ok(!b.stored.get('seiya.chats.v1').includes(o.session));
- const stored=b.stored,brokers=b.brokers;b=browser(stored,brokers);await settle();assert.equal(chats(b),0);assert.equal(b.run('activeId'),id);assert.ok(button(b.run('seiyaImagePanel'),'Ver imagen'));
+  const stored=b.stored,brokers=b.brokers;b=browser(stored,brokers);await settle();assert.equal(chats(b),0);assert.equal(b.run('activeId'),id);assert.equal(b.blobs(),1);
  // Reloading a lost ACK keeps the same ID and can recover without another chat.
  b=browser();await settle();await b.send('lost before reload');const ref=b.run('activeChat().chatImagePending.id');const old=b;b=browser(b.stored,b.brokers);await settle();assert.equal(b.run('activeChat().chatImagePending.id'),ref);b.get('prompt').value='new draft';b.get('prompt').oninput();await b.run('seiyaRecoverChatImage.onclick()');assert.equal(chats(b),0);assert.equal(old.generated(),1);assert.equal(b.get('prompt').value,'new draft');assert.equal(b.run('activeChat().draft'),'new draft');
  // Persistence failure rolls back; fresh-list absence/auth never clears pending.

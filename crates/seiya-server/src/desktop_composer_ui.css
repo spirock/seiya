@@ -1,0 +1,80 @@
+.composer.seiya-compact-composer { background:#262626; border-color:transparent; padding:.7rem; }
+.seiya-compact-composer:focus-within { border-color:#676767; }
+.seiya-compact-composer textarea { min-height:3.25rem; padding:.4rem .65rem; }
+.seiya-compact-composer textarea::placeholder { color:#a7a7a7; }
+.seiya-compact-composer .controls { display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:.5rem; }
+.seiya-composer-popup { position:relative; min-width:0; }
+.seiya-composer-chip, .seiya-compact-composer #send {
+ display:block; min-height:44px; border:0; border-radius:999px; padding:.35rem .85rem;
+ background:#393939; color:#f0f0f0; line-height:2; cursor:pointer;
+ max-width:min(53vw,23rem); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.seiya-composer-popup:first-of-type .seiya-composer-chip, .seiya-compact-composer #send { width:44px; padding:0; text-align:center; font-size:1.35rem; }
+.seiya-composer-chip::-webkit-details-marker { display:none; }
+.seiya-composer-chip:hover, .seiya-compact-composer #send:hover { background:#484848; }
+.seiya-composer-chip:focus-visible, .seiya-composer-menu :is(button,a):focus-visible { outline:2px solid #c9bcff; outline-offset:2px; }
+.seiya-composer-menu {
+ position:absolute; z-index:3; bottom:calc(100% + .5rem); right:0; max-height:min(65dvh,28rem); overflow-y:auto;
+ width:min(17rem,63vw); background:#262626; border:1px solid #555; border-radius:.9rem; padding:.6rem;
+}
+.seiya-composer-menu p { font-size:.8rem; color:#bbb; margin:.3rem; text-align:left; }
+.seiya-composer-menu :is(button,a) { width:100%; overflow-wrap:anywhere; margin:.15rem 0; }
+.seiya-composer-menu a { display:block; color:#ddd1ff; padding:.35rem .6rem; }
+.seiya-composer-menu a:hover { background:#484848; }
+.seiya-composer-mode { margin-right:auto; font-size:.85rem; color:#ddd1ff; }
+.seiya-file-card {
+  margin-top: .75rem;
+  padding-top: .75rem;
+  border-top: 1px solid currentColor;
+}
+.seiya-file-card p, .seiya-file-content {
+  overflow-wrap: anywhere;
+}
+.seiya-file-content {
+  white-space: pre-wrap;
+  max-height: 12rem;
+  overflow: auto;
+}
+.seiya-file-card button {
+  margin: 0 .4rem .3rem 0;
+}
+.seiya-copyable { position: relative; }
+.seiya-copy {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 6px;
+  color: #ddd;
+}
+.seiya-copy svg { width: 18px; height: 18px; }
+.seiya-copy-top { position: absolute; top: 0; right: 0; }
+.seiya-copyable > .label { min-height: 28px; padding-right: 42px; }
+.seiya-copy-bottom { margin: .45rem 0 0 auto; }
+.seiya-workspace {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.seiya-session {
+  flex: 0 0 270px;
+  min-width: 0;
+  padding: 1rem;
+  background: #191919;
+  border-left: 1px solid #444;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.seiya-session :is(h2,h3,p) { margin: 0 0 .6rem; }
+.seiya-session form { margin: .8rem 0; }
+.seiya-session label, .seiya-plan-question label { display: block; }
+.seiya-session textarea, .seiya-plan-question textarea { border: 1px solid #666; border-radius: .4rem; margin-block: .35rem; }
+.seiya-session ol { padding-left: 1.4rem; }
+.seiya-session li { margin-bottom: .65rem; }
+.seiya-session pre { white-space: pre-wrap; max-height: 15rem; overflow: auto; }
+@media (max-width: 840px) {
+  body:has(.seiya-session) { flex-wrap: wrap; height: auto; }
+  body:has(.seiya-session) > main { min-height: 100dvh; }
+  .seiya-session { flex-basis: 100%; }
+}

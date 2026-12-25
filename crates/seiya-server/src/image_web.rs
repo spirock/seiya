@@ -1,6 +1,6 @@
 //! Explicit temporary host: Gemma and images share one slot, never residency.
 use crate::{
-    image_jobs::{self, ImageJobs},
+    image_jobs::{self, Executor as _, ImageJobs},
     managed_residency::{
         Driver as Residency, Lease as ResidencyLease, Phase as ResidencyPhase,
         Role as ResidencyRole,
@@ -242,21 +242,64 @@ impl HostGate for Session {
 struct Images {
     session: Arc<Session>,
     native: image_jobs::native::NativeImage,
+    desktop_gate: Option<(Arc<tokio::sync::Semaphore>, Arc<AtomicBool>)>,
+    _profile_lock: Option<fs::File>,
 }
 impl image_jobs::Executor for Images {
     fn available(&self) -> bool {
         self.native.available()
     }
+    fn maps_weights(&self) -> bool {
+        self.native.maps_weights()
+    }
     fn generate(
         &self,
+        r: ImageRequest,
+        cancel: watch::Receiver<bool>,
+        stage: watch::Sender<ImageStage>,
+    ) -> image_jobs::Work {
+        self.work(None, r, cancel, stage)
+    }
+    fn generate_bound(
+        &self,
+        id: uuid::Uuid,
+        r: ImageRequest,
+        cancel: watch::Receiver<bool>,
+        stage: watch::Sender<ImageStage>,
+    ) -> image_jobs::Work {
+        self.work(Some(id), r, cancel, stage)
+    }
+}
+impl Images {
+    fn work(
+        &self,
+        id: Option<uuid::Uuid>,
         r: ImageRequest,
         mut cancel: watch::Receiver<bool>,
         stage: watch::Sender<ImageStage>,
     ) -> image_jobs::Work {
         let session = self.session.clone();
+        let desktop_gate = self.desktop_gate.clone();
         let mut stages = stage.subscribe();
-        let work = self.native.generate(r, cancel.clone(), stage);
+        let work = if let Some(id) = id {
+            self.native.generate_bound(id, r, cancel.clone(), stage)
+        } else {
+            self.native.generate(r, cancel.clone(), stage)
+        };
         Box::pin(async move {
+            let _desktop_permit = if let Some((gate, uncertain)) = &desktop_gate {
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel.changed() => return Err(image_jobs::Failure::Cancelled),
+                    p = gate.acquire() => p.map_err(|_| image_jobs::Failure::Blocked)?,
+                };
+                if uncertain.load(Ordering::Acquire) {
+                    return Err(image_jobs::Failure::Blocked);
+                }
+                Some(permit)
+            } else {
+                None
+            };
             let mut turn = tokio::select! {t=session.acquire(2)=>t.map_err(|_|image_jobs::Failure::Blocked)?,_=cancel.changed()=>return Err(image_jobs::Failure::Cancelled)};
             if *cancel.borrow() {
                 turn.confirm();
@@ -274,15 +317,85 @@ impl image_jobs::Executor for Images {
                     }
                 }
             };
-            let _ = turn.advance(ResidencyPhase::Unloading);
-            if result == Err(image_jobs::Failure::Uncertain) {
-                session.fail();
+            finish_image_turn(turn, &result);
+            if matches!(result, Err(image_jobs::Failure::Uncertain)) {
+                if let Some((_, uncertain)) = &desktop_gate {
+                    uncertain.store(true, Ordering::Release);
+                }
             }
-            turn.confirm();
-            drop(turn);
             result
         })
     }
+}
+/// Open the existing desktop image registry without staging or starting a text engine.
+pub(crate) fn desktop_image_broker(
+    profile: &[u8],
+    gate: Arc<tokio::sync::Semaphore>,
+    uncertain: Arc<AtomicBool>,
+) -> Result<Arc<ImageJobs>, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let config =
+        crate::desktop_config::check_bytes(profile).map_err(|_| "image_profile_invalid")?;
+    let files = config.images.ok_or("images_not_configured")?;
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("desktop_home_required")?)
+        .canonicalize()
+        .map_err(|_| "desktop_home_required")?;
+    let coordination = Coordination::portable(&home, &config.coordination_dir)?;
+    let profile_lock = seiya_observe::image::coordination::profile_lock(&config.data_dir)?;
+    let environment =
+        Environment::portable(config.data_dir.clone(), coordination)?.with_mmap_weights();
+    drop(environment.lease()?);
+    for name in ["images", "settings"] {
+        let path = config.data_dir.join(name);
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err("history_subdirectory".into()),
+        }
+    }
+    let settings = crate::diagnostics::Diagnostics::persistent(
+        &config.data_dir.join("settings"),
+        Arc::new(native::memory),
+    )?;
+    settings
+        .initialize_features(config.features)
+        .map_err(|_| "portable_settings")?;
+    let session = Arc::new(Session {
+        feature_controlled: true,
+        multiagent_configured: false,
+        images_enabled: true,
+        until: None,
+        settings,
+        enabled: AtomicBool::new(true),
+        failed: AtomicBool::new(false),
+        residency: Residency::new(),
+    });
+    ImageJobs::persistent_with_review(
+        Arc::new(Images {
+            session: session.clone(),
+            native: image_jobs::native::NativeImage::with_environment(
+                RuntimeFiles {
+                    binary: files.binary,
+                    assets: files.assets_dir,
+                },
+                session.clone(),
+                environment.clone(),
+            ),
+            desktop_gate: Some((gate, uncertain)),
+            _profile_lock: Some(profile_lock),
+        }),
+        session,
+        &crate::image_history_switch::active(&config.data_dir)?,
+        |job| environment.reviewed_image_job(job),
+        crate::image_history_switch::archived_summaries(&config.data_dir)?,
+    )
+}
+fn finish_image_turn(mut turn: Turn, result: &Result<Vec<u8>, image_jobs::Failure>) {
+    let _ = turn.advance(ResidencyPhase::Unloading);
+    if matches!(result, Err(image_jobs::Failure::Uncertain)) {
+        turn.session.fail();
+    }
+    turn.confirm();
 }
 struct Chat {
     model: &'static str,
@@ -447,7 +560,8 @@ impl Chat {
             ..Default::default()
         };
         let mut samples = Vec::new();
-        let result=async{
+        let mut runtime_start_ms = None;
+        let mut result=async{
             for p in ["home","tmp"]{fs::create_dir(root.join(p)).map_err(|_|TransportError::Unavailable)?;}
             let reservation=std::net::TcpListener::bind("127.0.0.1:0").map_err(|_|TransportError::Unavailable)?;let port=reservation.local_addr().map_err(|_|TransportError::Unavailable)?.port();drop(reservation);
             let profile=format!("(version 1)(allow default)(deny file-write* (subpath {}))",serde_json::to_string(&self.source).map_err(|_|TransportError::Unavailable)?);
@@ -472,6 +586,7 @@ impl Chat {
             }
             if !inventory(port).await?["models"].as_array().is_some_and(Vec::is_empty){return Err(TransportError::Unavailable);}
             let chat=NativeChat::new(port,self.model)?;
+            runtime_start_ms = Some(start.elapsed().as_secs_f64()*1000.0);
             turn.advance(ResidencyPhase::Running)?;
             save(&root,"attempt.json",&json!({"inference_requested":true,"model":self.model})).map_err(|_|TransportError::Unavailable)?;
             let work=chat.complete(input);tokio::pin!(work);
@@ -483,11 +598,17 @@ impl Chat {
             answer
         }.await;
         let _ = turn.advance(ResidencyPhase::Unloading);
+        let cleanup_start = Instant::now();
         let cleanup = owner.finish();
+        let cleanup_ms = cleanup_start.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(reply) = &mut result {
+            reply["ollama_timing"]["runtime_start_ms"] = json!(runtime_start_ms);
+            reply["ollama_timing"]["runtime_cleanup_ms"] = json!(cleanup_ms);
+        }
         let saved = save(
             &root,
             "observations.json",
-            &json!({"samples":samples,"response_received":result.is_ok(),"error":result.as_ref().err().map(|e|format!("{e:?}")),"usage":result.as_ref().ok().map(|v|&v["usage"])}),
+            &json!({"samples":samples,"response_received":result.is_ok(),"error":result.as_ref().err().map(|e|format!("{e:?}")),"usage":result.as_ref().ok().map(|v|&v["usage"]), "ollama_timing":result.as_ref().ok().map(|v|&v["ollama_timing"]), "cleanup_confirmed":cleanup.is_ok()}),
         );
         cleanup?;
         turn.confirm();
@@ -552,7 +673,15 @@ impl Chat {
                     ));
             }
             self.session.fail();
-            return Err(TransportError::Unavailable);
+            return Err(
+                if reason == "memory_pressure_swap_or_stale_observation" && memory["pressure"] == 4
+                {
+                    // turn() returns this only if finish() and evidence writing succeed.
+                    TransportError::CriticalMemoryStop
+                } else {
+                    TransportError::Unavailable
+                },
+            );
         }
         let child = owner.child.as_mut().ok_or(TransportError::Unavailable)?;
         if child.refresh().is_err() || child.status().is_some() {
@@ -757,6 +886,14 @@ pub(crate) async fn desktop(
     chat_only: bool,
     control: DesktopControl,
 ) -> Result<(), String> {
+    desktop_with_weight_loading(profile, chat_only, control, true).await
+}
+async fn desktop_with_weight_loading(
+    profile: &[u8],
+    chat_only: bool,
+    control: DesktopControl,
+    mmap_weights: bool,
+) -> Result<(), String> {
     let config =
         crate::desktop_config::check_bytes(profile).map_err(|_| "desktop_profile_invalid")?;
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("desktop_home_required")?)
@@ -790,7 +927,10 @@ pub(crate) async fn desktop(
         }
         coordination = coordination.with_development_review()?;
     }
-    let environment = Environment::portable(config.data_dir.clone(), coordination)?;
+    let mut environment = Environment::portable(config.data_dir.clone(), coordination)?;
+    if mmap_weights {
+        environment = environment.with_mmap_weights();
+    }
     let root = config
         .data_dir
         .join(format!("run-{}", uuid::Uuid::new_v4()));
@@ -1012,7 +1152,11 @@ async fn run_mode(
     } else {
         None
     };
-    if images_configured && session.enabled() {
+    // The mounted desktop opens text chat without hashing image weights or
+    // probing image-only resources. generate_with still checks them before
+    // spawning sd-cli. Host admission above keeps shared cleanup guards.
+    let mounted_desktop = desktop.as_ref().is_some_and(|d| d.mount.is_some());
+    if images_configured && session.enabled() && !mounted_desktop {
         let preflight = job::preflight_with(
             files.clone().ok_or("image_files_required")?,
             session.clone(),
@@ -1054,7 +1198,7 @@ async fn run_mode(
     let images = if !images_configured {
         None
     } else {
-        Some(ImageJobs::persistent(
+        Some(ImageJobs::persistent_with_review(
             Arc::new(Images {
                 session: session.clone(),
                 native: image_jobs::native::NativeImage::with_environment(
@@ -1062,9 +1206,21 @@ async fn run_mode(
                     session.clone(),
                     environment.clone(),
                 ),
+                desktop_gate: None,
+                _profile_lock: None,
             }),
             session.clone(),
-            &config.history.join("images"),
+            &if mounted_desktop {
+                crate::image_history_switch::active(&config.history)?
+            } else {
+                config.history.join("images")
+            },
+            |job| environment.reviewed_image_job(job),
+            if mounted_desktop {
+                crate::image_history_switch::archived_summaries(&config.history)?
+            } else {
+                None
+            },
         )?)
     };
     let auxiliary: Arc<dyn crate::jobs::Executor> = if auxiliary_configured {
@@ -1143,8 +1299,7 @@ async fn run_mode(
     if let Some(home) = desktop.as_ref().and_then(|d| d.setup_home.clone()) {
         state.desktop_setup_home(home);
     }
-    let mounted = desktop.as_ref().is_some_and(|d| d.mount.is_some());
-    let tcp = if mounted {
+    let tcp = if mounted_desktop {
         None
     } else {
         Some(
@@ -1193,7 +1348,7 @@ async fn run_mode(
     if desktop.as_ref().is_some_and(|d| *d.stop.borrow()) {
         return Err("desktop_start_cancelled".into());
     }
-    let mut web = if mounted {
+    let mut web = if mounted_desktop {
         desktop
             .as_mut()
             .and_then(|d| d.mount.take())
@@ -1303,6 +1458,30 @@ mod real_chat_image;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn image_stop_restores_chat_only_when_cleanup_was_confirmed() {
+        for (result, chat_available) in [
+            (image_jobs::Failure::Blocked, true),
+            (image_jobs::Failure::MemoryBudget, true),
+            (image_jobs::Failure::Uncertain, false),
+        ] {
+            let session = session();
+            let turn = session.acquire(2).await.unwrap();
+            turn.advance(ResidencyPhase::Loading).unwrap();
+            turn.advance(ResidencyPhase::Running).unwrap();
+            assert!(!session.admits(FOREGROUND, ""));
+            finish_image_turn(turn, &Err(result));
+            assert_eq!(session.admits(FOREGROUND, ""), chat_available);
+            if chat_available {
+                assert!(session.residency.idle());
+            } else {
+                assert_eq!(
+                    session.residency.snapshot().phase,
+                    ResidencyPhase::Quarantined
+                );
+            }
+        }
+    }
     #[test]
     fn critical_probe_requires_exact_debug_desktop_8016_opt_in() {
         let test: SocketAddr = "127.0.0.1:8016".parse().unwrap();

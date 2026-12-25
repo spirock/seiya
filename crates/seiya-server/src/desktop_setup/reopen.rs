@@ -22,7 +22,10 @@ impl Drop for Owner {
 }
 
 pub(super) fn serve(home: String) -> Result<Owner, String> {
-    let path = path()?;
+    serve_at(path()?, home)
+}
+
+fn serve_at(path: PathBuf, home: String) -> Result<Owner, String> {
     // Solo el proceso que ya ha adquirido el puerto 8015 llega aquí.
     if let Ok(m) = fs::symlink_metadata(&path) {
         if !m.file_type().is_socket() {
@@ -42,7 +45,10 @@ pub(super) fn serve(home: String) -> Result<Owner, String> {
 }
 
 pub(super) async fn current() -> Result<String, String> {
-    let path = path()?;
+    current_at(path()?).await
+}
+
+async fn current_at(path: PathBuf) -> Result<String, String> {
     tokio::time::timeout(Duration::from_secs(2), async {
         let socket = UnixStream::connect(path).await.ok()?;
         if socket.peer_cred().ok()?.uid() != unsafe { libc::geteuid() } {
@@ -56,4 +62,37 @@ pub(super) async fn current() -> Result<String, String> {
     .ok()
     .flatten()
     .ok_or_else(|| "desktop_port_busy_no_adoption".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[tokio::test]
+    async fn repeated_launch_reuses_only_the_chat_url() {
+        let directory =
+            std::env::temp_dir().join(format!("seiya-r-{}", uuid::Uuid::new_v4().simple()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let path = directory.join("s");
+        let home = "http://127.0.0.1:8015/app/0123456789abcdef0123456789abcdef/";
+        assert!(current_at(path.clone()).await.is_err());
+        let owner = serve_at(path.clone(), home.into()).unwrap();
+        assert_eq!(current_at(path.clone()).await.unwrap(), home);
+        assert_eq!(current_at(path.clone()).await.unwrap(), home);
+        drop(owner);
+        assert!(current_at(path.clone()).await.is_err());
+
+        let owner = serve_at(
+            path.clone(),
+            "http://127.0.0.1:8015/session/rejected".into(),
+        )
+        .unwrap();
+        assert!(current_at(path).await.is_err());
+        drop(owner);
+        fs::remove_dir(directory).unwrap();
+    }
 }

@@ -69,7 +69,7 @@ class ImageRuntimePackagingTests(unittest.TestCase):
                                      image_runtime=binaries / 'sd-cli',
                                      image_runtime_sha256=digest)
             build.verify_rust_stage(stage, True, 'arm64')
-            notices = stage / 'Applications/Seiya Rust.app/Contents/Resources/sdcpp'
+            notices = stage / 'Applications/Seiya Desktop.app/Contents/Resources/sdcpp'
             for name in runtime.NOTICES:
                 notice = notices / name
                 self.assertTrue(notice.is_file())

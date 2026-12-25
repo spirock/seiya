@@ -8,12 +8,12 @@ from build import rust_binary, icon_asset
 
 
 def inspect(root, arch, revision=None):
-    if {p.name for p in root.iterdir()} != {'Seiya Rust.app', 'Applications', 'README.md', 'SHA256SUMS'}:
+    if {p.name for p in root.iterdir()} != {'Seiya Desktop.app', 'Applications', 'README.md', 'SHA256SUMS'}:
         raise SystemExit('Unexpected DMG root payload.')
     link = root / 'Applications'
     if not link.is_symlink() or link.readlink() != Path('/Applications'):
         raise SystemExit('Expected Applications shortcut only.')
-    app = root / 'Seiya Rust.app'
+    app = root / 'Seiya Desktop.app'
     if app.is_symlink() or not app.is_dir():
         raise SystemExit('Regular app bundle required.')
     files = set()
@@ -22,7 +22,7 @@ def inspect(root, arch, revision=None):
             raise SystemExit('Unexpected symlink inside app bundle.')
         if path.is_file():
             files.add(path.relative_to(root).as_posix())
-    expected = {'Seiya Rust.app/Contents/' + name for name in (
+    expected = {'Seiya Desktop.app/Contents/' + name for name in (
         'Info.plist', 'MacOS/Seiya', 'MacOS/seiya-desktop', 'MacOS/seiya-server',
         'Resources/Seiya.command', 'Resources/seiya.icns', *('Resources/' + n for n in (
             'README.md','APP_RUST.md','PARIDAD_RUST.md','BACKENDS_LOCALES.md','ICONOS_APP.md',
@@ -32,6 +32,12 @@ def inspect(root, arch, revision=None):
             'local-models.example.json','LOCAL_MODELS.md','BUILD-INFO.json')))}
     resources = app / 'Contents/Resources'
     info = json.loads((resources / 'BUILD-INFO.json').read_text())
+    if 'tools' in info:
+        if arch != 'arm64':
+            raise SystemExit('Unexpected Seiya Tools architecture.')
+        import tools_runtime
+        tools_runtime.verify(resources / 'tools', info['tools'], rust_binary)
+        expected.update('Seiya Desktop.app/Contents/Resources/tools/' + name for name in tools_runtime.FILES)
     if 'image_runtime_sha256' in info:
         if arch != 'arm64':
             raise SystemExit('Unexpected image runtime architecture.')
@@ -43,12 +49,12 @@ def inspect(root, arch, revision=None):
                 or json.loads(evidence.read_text()) !=
                 {'binary_sha256': info['image_runtime_sha256'], 'exit_code': 0}):
             raise SystemExit('DMG image runtime metadata mismatch.')
-        expected.update('Seiya Rust.app/Contents/Resources/sdcpp/' + n for n in
+        expected.update('Seiya Desktop.app/Contents/Resources/sdcpp/' + n for n in
                         ('build/bin/sd-cli', 'build-evidence.json', *image_runtime.NOTICES))
     if files != expected:
         raise SystemExit('DMG app differs from explicit allowlist.')
     digest = hashlib.sha256(icon_asset('seiya.icns')).hexdigest()
-    if (info.get('icons') != {'Applications/Seiya Rust.app/Contents/Resources/seiya.icns': digest}
+    if (info.get('icons') != {'Applications/Seiya Desktop.app/Contents/Resources/seiya.icns': digest}
             or hashlib.sha256((resources / 'seiya.icns').read_bytes()).hexdigest() != digest
             or plistlib.loads((app / 'Contents/Info.plist').read_bytes()).get('CFBundleIconFile') != 'seiya.icns'):
         raise SystemExit('DMG icon metadata/registration/hash mismatch.')
