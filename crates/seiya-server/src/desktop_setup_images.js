@@ -1,16 +1,19 @@
 'use strict';
-// Explicit image-model downloader. No network or file changes on page load.
+// Explicit image-model preparation. No network or file changes on page load.
 (() => {
   const el = id => document.getElementById(id);
   const info = el('setupImageInfo');
   if (!info || !el('setupImageDownload')) return;
   const out = el('setupImageInfoOut');
   const consent = el('setupImageConsent');
+  const state = el('setupImageState');
+  const settings = el('setupImageAssets');
   const message = text => { el('setupMessage').textContent = text; };
   const explain = code => {
     if (code === 'image_download_approval_required') return 'La descarga exige confirmación explícita; marca la casilla y vuelve a intentarlo.';
-    if (code === 'image_directory_invalid') return 'Indica la carpeta de assets de imagen antes de descargar.';
-    if (code === 'download_directory_missing' || code === 'download_directory_private_required' || code === 'download_directory_policy') return 'La carpeta debe existir, ser privada y estar fuera de iCloud/temporales. No se han cambiado permisos.';
+    if (code === 'image_assets_incomplete' || code === 'image_asset_mismatch') return 'La carpeta seleccionada no contiene los tres archivos válidos. No se importó ni borró nada.';
+    if (code === 'image_asset_destination_exists') return 'Ya hay un archivo con otro contenido en la carpeta privada de Seiya. No se sobrescribió.';
+    if (code === 'image_directory_invalid') return 'Selecciona una carpeta válida antes de importar.';
     if (code === 'download_disk_reserve') return 'No hay espacio suficiente (≈10 GB más reserva). No se descargó nada.';
     if (code === 'operation_busy' || code === 'download_deadline' || code === 'download_connect_deadline') return 'Operación ocupada o tiempo de espera agotado. No se reintentó automáticamente.';
     return code;
@@ -23,6 +26,15 @@
     if (!response.ok) throw new Error(data.error || 'Solicitud rechazada.');
     return data;
   }
+  async function refresh() {
+    try {
+      const v = await api('image-assets/state');
+      state.textContent = v.ready
+        ? 'Modelos de imagen listos en la carpeta privada de Seiya.'
+        : (v.error ? 'Modelos no disponibles: ' + explain(v.error) : 'Faltan los modelos de imagen. Puedes importarlos o descargarlos.');
+    } catch (e) { state.textContent = 'No se pudo comprobar el estado.'; }
+  }
+  refresh();
   el('setupImageInfo').addEventListener('click', async () => {
     try {
       const v = await api('image-assets/info');
@@ -38,18 +50,28 @@
       message('Detalles cargados. No se ha descargado ni modificado nada.');
     } catch (e) { message(explain(e.message) + ' No se reintentó.'); }
   });
-  el('setupImageDownload').addEventListener('click', async () => {
-    const directory = el('setupImageAssets').value.trim();
-    if (!consent.checked) return message('Marca la confirmación de licencia y tamaño antes de descargar.');
-    if (!directory) return message('Indica primero la carpeta de assets de imagen.');
-    consent.disabled = true;
-    out.textContent = 'Descargando y verificando tamaños y hashes; no cierres la aplicación…';
+  // The picker fills the hidden field; importing happens only when the user confirms.
+  settings.addEventListener('change', async () => {
+    const directory = settings.value.trim();
+    if (!directory) return;
+    if (!window.confirm('¿Importar los tres archivos de esa carpeta a la carpeta privada de Seiya? No se moverá ni borrará el original.')) return;
     try {
-      const v = await api('image-assets/download', {directory:directory, approval:'image21-turbo-q4-three-assets-noncommercial-evaluation'});
+      await api('image-assets/import', {directory:directory});
+      message('Modelos importados y verificados.');
+      await refresh();
+    } catch (e) { message(explain(e.message) + ' No se reintentó la acción.'); }
+    finally { settings.value = ''; }
+  });
+  el('setupImageDownload').addEventListener('click', async () => {
+    if (!consent.checked) return message('Marca la confirmación de licencia y tamaño antes de descargar.');
+    consent.disabled = true;
+    state.textContent = 'Descargando y verificando tamaños y hashes; no cierres la aplicación…';
+    try {
+      const v = await api('image-assets/download', {approval:'image21-turbo-q4-three-assets-noncommercial-evaluation'});
       if (v.error) throw new Error(v.error);
-      out.textContent = 'Descarga verificada. Revisa la configuración antes de activar imágenes: compilar o descargar no acredita generación real.';
-      message('Modelos de imagen descargados y verificados.');
-    } catch (e) { out.textContent = ''; message(explain(e.message) + ' No se reintentó la acción.'); }
+      message('Modelos descargados y verificados en la carpeta privada de Seiya.');
+      await refresh();
+    } catch (e) { message(explain(e.message) + ' No se reintentó la acción.'); }
     finally { consent.disabled = false; }
   });
 })();

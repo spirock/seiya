@@ -7,7 +7,7 @@
  review.insertAdjacentElement('afterend',feedback);
  let requested=false;
  function explain(text){
-  if(/images\.binary:(absolute_path_required|existing_path_required|regular_file_required|unreadable)/.test(text))return 'Selecciona el ejecutable compatible de imágenes (sd-cli), o desactiva las imágenes en este borrador para probar solo texto. '+text;
+  if(/images\.binary:(absolute_path_required|existing_path_required|regular_file_required|unreadable)/.test(text))return 'El motor de imágenes incluido no está disponible o no pudo verificarse. Comprueba la instalación de Seiya o desactiva las imágenes para probar solo texto. '+text;
   if(/images\.assets_dir:/.test(text))return 'Selecciona la carpeta de assets de imagen compatible, o desactiva las imágenes en este borrador. '+text;
   if(/llm_binary:/.test(text))return 'Revisa la ruta del ejecutable Ollama compatible en «Motor y almacén local». Encontrarlo no certifica sus modelos. '+text;
   if(/model_store:/.test(text))return 'Revisa la carpeta del almacén de modelos compatible en «Motor y almacén local». Instalar Seiya no instala pesos. '+text;

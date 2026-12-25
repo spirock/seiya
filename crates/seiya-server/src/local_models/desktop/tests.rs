@@ -244,7 +244,7 @@ fn ollama_model_can_be_saved_without_catalogue_but_only_as_owned_runtime_profile
     let snap = adapter.snapshot().unwrap();
     let mut draft = snap.draft;
     draft.roles.brain = "gemma4:12b".into();
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
         assert!(!adapter.supports(&draft));
         assert!(adapter.review(draft, snap.baseline).is_err());
         return;

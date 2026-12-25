@@ -30,10 +30,23 @@ def inspect(root, arch, revision=None):
             'desktop-chat-images.example.json','local-models-images.example.json',
             'LICENSE','THIRD_PARTY_NOTICES.md','desktop.example.json',
             'local-models.example.json','LOCAL_MODELS.md','BUILD-INFO.json')))}
-    if files != expected:
-        raise SystemExit('DMG app differs from explicit allowlist.')
     resources = app / 'Contents/Resources'
     info = json.loads((resources / 'BUILD-INFO.json').read_text())
+    if 'image_runtime_sha256' in info:
+        if arch != 'arm64':
+            raise SystemExit('Unexpected image runtime architecture.')
+        import image_runtime
+        from image_runtime import validate_runtime
+        runtime = resources / 'sdcpp/build/bin/sd-cli'
+        evidence = resources / 'sdcpp/build-evidence.json'
+        if (validate_runtime(runtime, info['image_runtime_sha256']) != info['image_runtime_sha256']
+                or json.loads(evidence.read_text()) !=
+                {'binary_sha256': info['image_runtime_sha256'], 'exit_code': 0}):
+            raise SystemExit('DMG image runtime metadata mismatch.')
+        expected.update('Seiya Rust.app/Contents/Resources/sdcpp/' + n for n in
+                        ('build/bin/sd-cli', 'build-evidence.json', *image_runtime.NOTICES))
+    if files != expected:
+        raise SystemExit('DMG app differs from explicit allowlist.')
     digest = hashlib.sha256(icon_asset('seiya.icns')).hexdigest()
     if (info.get('icons') != {'Applications/Seiya Rust.app/Contents/Resources/seiya.icns': digest}
             or hashlib.sha256((resources / 'seiya.icns').read_bytes()).hexdigest() != digest

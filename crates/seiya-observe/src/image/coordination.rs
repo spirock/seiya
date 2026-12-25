@@ -305,6 +305,111 @@ impl Coordination {
         })
     }
 
+    /// Archive an unresolved native marker into a timestamped subdirectory.
+    /// Requires exclusive lease, verified marker bytes, a confirmed-closed
+    /// process group and a free private port. Never deletes evidence and never
+    /// starts an inference operation. Repeated calls are idempotent.
+    pub fn archive_native_pending(&self) -> Result<PathBuf, String> {
+        let _lease = self.acquire_locked()?;
+        let domain = self.stable.as_ref().ok_or("review_not_available")?;
+        let pending = domain.join(NATIVE_INFLIGHT);
+        let value: Value =
+            serde_json::from_slice(&private_marker(&pending)?).map_err(|_| "review_intent_json")?;
+        if value != serde_json::json!({"version":1,"operation":"ollama","cleanup_confirmed":false})
+        {
+            return Err("review_unexpected_marker".into());
+        }
+        // Evidence of a real operator review: a cleanup record with a
+        // confirmed closed process and a released private port.
+        let cleanup = domain.join("pair-cleanup-uncertain.json");
+        let record: Value = serde_json::from_slice(&private_marker(&cleanup)?)
+            .map_err(|_| "review_cleanup_json")?;
+        let pid = record["pid"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v > 0 && *v <= i32::MAX as u32)
+            .ok_or("review_pid_invalid")?;
+        let port = record["port"]
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|v| *v >= 49152)
+            .ok_or("review_port_invalid")?;
+        if !reviewed_group_is_empty(pid).map_err(|_| "review_process_unavailable")? {
+            return Err("review_process_present".into());
+        }
+        let _reserved = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .map_err(|_| "review_private_port_busy")?;
+        drop(_reserved);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "review_time")?
+            .as_secs();
+        let folder = domain.join(format!("review-{}", stamp));
+        fs::create_dir(&folder).map_err(|_| "review_archive_create")?;
+        #[cfg(unix)]
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700))
+            .map_err(|_| "review_archive_mode")?;
+        for name in [NATIVE_INFLIGHT, "pair-cleanup-uncertain.json"] {
+            let to = folder.join(name);
+            if to.symlink_metadata().is_ok() {
+                continue;
+            }
+            fs::rename(domain.join(name), &to).map_err(|_| "review_archive_move")?;
+        }
+        Ok(folder)
+    }
+
+    fn acquire_locked(&self) -> Result<ModelLease, String> {
+        // Take the same exclusive file lease as acquire, but skip the marker
+        // checks that intentionally block normal operation: archiving exists
+        // precisely to resolve those markers after operator-grade evidence.
+        let mut domains = Vec::new();
+        if let Some(stable) = &self.stable {
+            domains.push((stable, true));
+        }
+        match fs::symlink_metadata(&self.legacy) {
+            Ok(_) => domains.push((&self.legacy, false)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.stable.is_some() => {}
+            Err(_) => return Err("legacy_coordination_unavailable".into()),
+        }
+        let mut lease = ModelLease {
+            files: Vec::new(),
+            domains: Vec::new(),
+            journal: NATIVE_INFLIGHT,
+        };
+        for (directory, create) in domains {
+            private_directory(directory)?;
+            let path = directory.join(LOCK);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(create)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+                .map_err(|_| "shared_lease_open")?;
+            let metadata = file.metadata().map_err(|_| "shared_lease_metadata")?;
+            if !metadata.is_file()
+                || metadata.nlink() != 1
+                || metadata.permissions().mode() & 0o077 != 0
+            {
+                return Err("invalid_lease_file".into());
+            }
+            // SAFETY: owned valid fd; cooperative nonblocking flock, never unlinked.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err("shared_lease_busy".into());
+            }
+            let current = fs::symlink_metadata(&path).map_err(|_| "shared_lease_changed")?;
+            if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
+                return Err("shared_lease_changed".into());
+            }
+            lease.files.push(file);
+            lease.domains.push(directory.clone());
+        }
+        Ok(lease)
+    }
+
     pub fn acquire(&self) -> Result<ModelLease, String> {
         let mut domains = Vec::new();
         if let Some(stable) = &self.stable {
@@ -663,6 +768,37 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+    #[test]
+    fn archive_requires_evidence_and_never_deletes_or_starts_inference() {
+        let f = Fixture::new();
+        let stable = f.root.join("stable");
+        let intent =
+            serde_json::json!({"version":1,"operation":"ollama","cleanup_confirmed":false});
+        fs::write(
+            stable.join(NATIVE_INFLIGHT),
+            serde_json::to_vec(&intent).unwrap(),
+        )
+        .unwrap();
+        // Without a cleanup record, archiving must fail and leave the marker.
+        assert!(f.coord.clone().archive_native_pending().is_err());
+        assert!(stable.join(NATIVE_INFLIGHT).is_file());
+        // With a malformed cleanup record, still fail closed.
+        fs::write(stable.join("pair-cleanup-uncertain.json"), b"{\"pid\":1}").unwrap();
+        assert!(f.coord.clone().archive_native_pending().is_err());
+        assert!(stable.join(NATIVE_INFLIGHT).is_file());
+        // A live PID (this process) with a private port must never be archived.
+        fs::write(
+            stable.join("pair-cleanup-uncertain.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "pid": std::process::id(),
+                "port": 49500u16,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(f.coord.clone().archive_native_pending().is_err());
+        assert!(stable.join(NATIVE_INFLIGHT).is_file());
     }
     #[cfg(all(target_os = "macos", debug_assertions))]
     #[test]

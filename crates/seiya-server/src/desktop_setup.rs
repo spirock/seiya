@@ -234,6 +234,21 @@ async fn status(State(s): State<Arc<Setup>>) -> Json<Value> {
         "inventory_supported":s.adapter.inventory_supported(),"model_manager_supported":crate::local_models::manager::supported(),"automatic_inference_requested":false,"inference_tested":false}),
     )
 }
+/// Human-readable recovery state. Never exposes raw paths or marker bytes.
+async fn recovery_status() -> Json<Value> {
+    let blocked = crate::local_models::desktop::recovery_blocked();
+    Json(json!({
+        "blocked": blocked,
+        "reason": if blocked {
+            "No pudimos confirmar que un modelo anterior terminó de cerrarse. Revisa que no quede ninguna sesión de Seiya abierta y vuelve a comprobarlo."
+        } else { "" }
+    }))
+}
+/// Re-check ownership without starting a model or deleting any evidence.
+async fn recovery_recheck() -> Json<Value> {
+    let blocked = crate::local_models::desktop::recovery_blocked();
+    Json(json!({"blocked":blocked,"recovered":!blocked}))
+}
 async fn residency(State(s): State<Arc<Setup>>) -> Json<Value> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
@@ -366,7 +381,6 @@ async fn image_assets_info() -> Json<Value> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImageAssetsDownload {
-    directory: String,
     approval: String,
 }
 /// Explicit, operator-approved download into an existing private directory.
@@ -379,23 +393,118 @@ async fn image_assets_download(
     if v.approval != APPROVAL {
         return failure("image_download_approval_required");
     }
-    if v.directory.is_empty() || v.directory.len() > 4096 || v.directory.contains('\0') {
-        return failure("image_directory_invalid");
-    }
     let Ok(_permit) = s.operation.try_acquire() else {
         return failure("operation_busy");
+    };
+    let root = match crate::local_models::image_store::root() {
+        Ok(root) => root,
+        Err(e) => return failure(e),
     };
     let mut shutdown = s.shutdown.subscribe();
     if *shutdown.borrow() {
         return failure("session_closed");
     }
     let result = tokio::select! {
-        value = seiya_observe::image::download::download_into(std::path::Path::new(&v.directory)) => value,
+        value = seiya_observe::image::download::download_into(&root) => value,
         _ = shutdown.changed() => Err("cancelled".into()),
     };
     match result {
         Ok(()) => Json(json!({"downloaded":true})).into_response(),
         Err(e) => failure(e),
+    }
+}
+/// Translate a blocked start into a human diagnosis with a single action.
+/// Read-only: no retries, no deletion, no inference is triggered here.
+async fn diagnosis(State(s): State<Arc<Setup>>) -> Json<Value> {
+    let c = s.control.lock().await;
+    let raw = c.error.clone().unwrap_or_default();
+    let (reason, action) = if raw.contains("image_preflight") {
+        match disk_headroom() {
+            Some(free) if free < 4 * 1024u64.pow(3) => (
+                format!("Falta espacio para generar imágenes (hay {free} bytes libres; se necesitan 4 GiB)."),
+                "Liberar espacio y comprobar de nuevo",
+            ),
+            _ => (
+                "No se pudieron verificar los recursos para el modelo de imagen (memoria o archivos)."
+                    .into(),
+                "Comprobar de nuevo",
+            ),
+        }
+    } else if raw.contains("cleanup_unconfirmed") || raw.contains("host_task_failed") {
+        (
+            "No pudimos confirmar que el motor anterior terminó de cerrarse.".into(),
+            "Comprobar de nuevo",
+        )
+    } else if !raw.is_empty() {
+        (format!("Arranque no completado: {raw}"), "Ver diagnóstico")
+    } else {
+        (String::new(), "")
+    };
+    Json(
+        json!({"phase":c.phase,"error":raw,"reason":reason,"action":action,"blocked":!reason.is_empty()}),
+    )
+}
+// `statfs` field widths differ across Unixes, so both conversions are
+// intentional here; lints are scoped to this function only.
+#[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions)]
+fn disk_headroom() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .and_then(|home| {
+                home.join("Library/Application Support/Seiya")
+                    .canonicalize()
+                    .ok()
+            })
+            .and_then(|dir| {
+                let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+                let mut info: std::mem::MaybeUninit<libc::statfs> = std::mem::MaybeUninit::zeroed();
+                // SAFETY: exact-size writable struct and NUL-terminated path.
+                if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+                    return None;
+                }
+                // SAFETY: success initialized the struct.
+                let info = unsafe { info.assume_init() };
+                u64::try_from(info.f_bavail).ok().and_then(|blocks| {
+                    u64::try_from(info.f_bsize)
+                        .ok()
+                        .and_then(|size| blocks.checked_mul(size))
+                })
+            })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageAssetsImport {
+    directory: String,
+}
+/// Import already-owned models into the permanent private store. No network,
+/// no move of the source, no overwrite of verified destinations.
+async fn image_assets_import(Json(v): Json<ImageAssetsImport>) -> Response {
+    if v.directory.is_empty() || v.directory.len() > 4096 || v.directory.contains('\0') {
+        return failure("image_directory_invalid");
+    }
+    match crate::local_models::image_store::import_from(std::path::Path::new(&v.directory)) {
+        Ok(()) => Json(json!({"imported":true})).into_response(),
+        Err(e) => failure(e),
+    }
+}
+/// State of the permanent image store, for the setup UI. No filesystem mutation.
+async fn image_assets_state() -> Json<Value> {
+    // Bounded metadata check only: never hash ~10 GB on a UI status poll.
+    // Full size/hash verification happens on import/download and before use.
+    match crate::local_models::image_store::root() {
+        Ok(root) => match crate::local_models::image_store::presence(&root) {
+            Ok(ready) => Json(json!({"ready":ready,"path":root.to_string_lossy()})),
+            Err(e) => Json(json!({"ready":false,"error":e})),
+        },
+        Err(e) => Json(json!({"ready":false,"error":e})),
     }
 }
 #[derive(Deserialize)]
@@ -657,6 +766,9 @@ fn application_at_with_key(
         .route("/api/residency", post(residency))
         .route("/api/detect", get(detect))
         .route("/api/update-check", post(check_update))
+        .route("/api/recovery/status", get(recovery_status))
+        .route("/api/recovery/recheck", post(recovery_recheck))
+        .route("/api/diagnosis", get(diagnosis))
         .route("/api/inventory", post(inventory))
         .route("/api/models", get(managed_models))
         .route("/api/models/pull", post(pull_model))
@@ -664,6 +776,8 @@ fn application_at_with_key(
         .route("/api/models/cancel", post(cancel_model_download))
         .route("/api/models/delete", post(delete_model))
         .route("/api/image-assets/info", get(image_assets_info))
+        .route("/api/image-assets/state", get(image_assets_state))
+        .route("/api/image-assets/import", post(image_assets_import))
         .route("/api/image-assets/download", post(image_assets_download))
         .route("/api/pick", post(pick))
         .route("/api/review", post(review))

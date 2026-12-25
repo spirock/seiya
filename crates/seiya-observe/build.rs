@@ -1,4 +1,15 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=SEIYA_IMAGE_RUNTIME_SHA256");
+    if let Ok(hash) = std::env::var("SEIYA_IMAGE_RUNTIME_SHA256") {
+        assert!(
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "SEIYA_IMAGE_RUNTIME_SHA256 must be a lowercase SHA256"
+        );
+        println!("cargo:rustc-env=SEIYA_IMAGE_RUNTIME_SHA256={hash}");
+    }
     println!("cargo:rerun-if-changed=src/native_owned_socket.c");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
