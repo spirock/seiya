@@ -23,7 +23,7 @@ pub(super) fn routes(router: Router<Arc<Setup>>) -> Router<Arc<Setup>> {
 }
 
 impl History {
-    async fn run<T: Send + 'static>(
+    pub(super) async fn run<T: Send + 'static>(
         &self,
         s: &Setup,
         f: impl FnOnce(&Store, u16) -> rusqlite::Result<T> + Send + 'static,
@@ -63,7 +63,7 @@ impl History {
 #[derive(Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
-    chat: String,
+    pub(super) chat: String,
     request: String,
 }
 impl Receipt {

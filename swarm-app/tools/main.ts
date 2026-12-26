@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
+import { lstat, mkdtemp, open, realpath, rm } from "node:fs/promises";
+import { constants } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { create } from "./node_modules/@opencode/sdk/dist/internal/host.js";
@@ -45,6 +46,26 @@ async function validatePath(root: string, value: unknown, optional: boolean) {
   }
 }
 
+// Capture the original once, even when the model edits a file several times.
+// Only the desktop receives these snapshots; never append them to model messages.
+async function original(path:string) {
+  try {
+    const info=await lstat(path);
+    if(!info.isFile() || info.nlink!==1 || info.size>32768 || (info.mode & 0o7111)) return;
+    const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    try {
+      const current=await file.stat();
+      if(current.dev!==info.dev || current.ino!==info.ino || current.nlink!==1) return;
+      const bytes=Buffer.alloc(info.size+1);
+      if((await file.read(bytes,0,bytes.length,0)).bytesRead!==info.size) return;
+      const text=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes.subarray(0,info.size));
+      if(!/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u.test(text)) return text;
+    } finally { await file.close(); }
+  } catch(error) {
+    if((error as NodeJS.ErrnoException).code==="ENOENT") return "";
+  }
+}
+
 async function run(input: Request) {
   const directory = await realpath(input.directory);
   if (directory !== input.directory) throw Error("workspace_changed");
@@ -73,6 +94,7 @@ async function run(input: Request) {
     const snapshot = yield* Effect.promise(() => host.runtime.runPromise(program));
     const messageID = `msg_seiya${randomUUID().replaceAll("-","")}`;
     const files = new Set<string>();
+    const originals = new Map<string,string>();
     const answer = yield* Effect.promise(() => work(input, async (name, args) => {
       if (!Object.hasOwn(definitions,name) || !args || typeof args !== "object" || Array.isArray(args)
         || ((name === "write" || name === "edit") && input.allow_write !== true)) throw Error("Herramienta no disponible.");
@@ -82,6 +104,15 @@ async function run(input: Request) {
       if (input.write_target && (name === "write" || name === "edit")) {
         if (typeof args.path !== "string" || relative(directory,isAbsolute(args.path) ? args.path : join(directory,args.path)) !== input.write_target) {
           throw Error("Solo el archivo de la tarea actual puede modificarse.");
+        }
+      }
+      if ((name==="write" || name==="edit") && typeof args.path==="string" && files.size<8) {
+        const path=isAbsolute(args.path)?args.path:join(directory,args.path);
+        const key=relative(directory,path);
+        if(!files.has(key)) {
+          originals.delete(key);
+          const before=await original(path);
+          if(before!==undefined) originals.set(key,before);
         }
       }
       const result = await host.runtime.runPromise(snapshot.execute({
@@ -97,7 +128,8 @@ async function run(input: Request) {
       }
       return result.content.filter(part=>part.type==="text").map(part=>part.text).join("\n").slice(0,20000);
     }));
-    return {...answer, files:[...files]};
+    const before=Object.fromEntries([...files].slice(0,8).map(path=>[path,originals.get(path)]));
+    return {...answer, files:[...files],before};
   })));
 }
 

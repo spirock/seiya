@@ -144,14 +144,17 @@ const filename = `${fs.realpathSync(directory)}/Gemma.txt`;
     assert.equal(typeof codingRequest.project,'string');
     assert.deepEqual(codingRequest.write,{target:'database/init.sql'});
     assert.equal(await page.getByText('Guardé un archivo que no existe.',{exact:true}).count(),0);
-    await page.getByText(`• ${fs.realpathSync(directory)}/database/init.sql`,{exact:false}).waitFor();
+    await page.locator('.seiya-written-code summary').filter({hasText:'database/init.sql · Leer código actual'}).waitFor();
     await page.unroute('**/api/tools/text');
     const written = [];
     await page.route('**/api/tools/text', route => {
       if(route.request().postDataJSON().operation==='workspace_check')return route.continue();
       const {write} = route.request().postDataJSON();
       written.push(write.target);
-      return route.fulfill({json:{text:'Archivo guardado.',tools:['write'],files:[write.target]}});
+      return route.fulfill({json:{text:'Archivo guardado.',tools:['write'],files:[write.target],
+        previews:[{path:write.target,text:'<p>Guardado</p>',changes:[
+          {kind:'removed',text:'Anterior\n'},{kind:'added',text:'<p>Guardado</p>'}
+        ]}]}});
     });
     await prompt.fill('Crea index.html y style.css.');
     await send.click();
@@ -163,6 +166,17 @@ const filename = `${fs.realpathSync(directory)}/Gemma.txt`;
     await permission.getByRole('button',{name:'Permitir siempre en este workspace',exact:true}).click();
     await panel.getByText('Guardar style.css · Completada',{exact:true}).waitFor();
     assert.deepEqual(written,['index.html','style.css']);
+    await page.getByText('OpenCode · write × 2',{exact:true}).waitFor();
+    const writtenPreview=page.locator('.seiya-written-code').filter({hasText:'index.html · Ver código guardado'}).first();
+    await writtenPreview.locator('summary').click();
+    await writtenPreview.locator('.seiya-line-removed').waitFor();
+    assert.equal(await writtenPreview.locator('.seiya-line-removed').textContent(),'Anterior\n');
+    assert.equal(await writtenPreview.locator('.seiya-line-added').textContent(),'<p>Guardado</p>');
+    const icon=writtenPreview.getByRole('button',{name:'Copiar código de index.html'});
+    assert.equal(await icon.locator('svg').count(),1);
+    assert.equal(await icon.textContent(),'');
+    await icon.click();
+    assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'<p>Guardado</p>');
     await page.unroute('**/api/tools/text');
     await page.getByRole('button',{name:'Conversación anterior',exact:true}).click();
     await page.getByRole('button',{name:'Elegir workspace',exact:true}).waitFor();
@@ -289,6 +303,46 @@ const filename = `${fs.realpathSync(directory)}/Gemma.txt`;
     await prompt.press('Enter');
     await page.getByRole('region',{name:'Permiso de escritura'}).getByRole('button',{name:'Permitir una vez',exact:true}).click();
     await pendingFile.getByText('Este borrador fue reemplazado',{exact:false}).waitFor();
+    await page.unroute('**/api/tools/text');
+    await page.unroute('**/api/ollama/chat');
+    const site={'index.html':'<a href="productos.html">Productos</a>\n','productos.html':'<p>Productos</p>\n',
+      'acerca.html':'<p>Acerca</p>\n','style.css':'body { color: red; }\n'};
+    const answer='Estructura:\n```\ncarpeta/\n```\n'+Object.entries(site).map(([name,text],i)=>
+      `### ${i+1}. \`${name}\` (Ejemplo)\n\n\`\`\`${name.split('.').pop()}\n${text}\`\`\``).join('\n\n');
+    await page.route('**/api/ollama/chat', route=>route.fulfill({
+      contentType:'application/x-ndjson',body:JSON.stringify({text:answer})+'\n{"done":true}\n',
+    }));
+    await prompt.fill('Muéstrame el ejemplo de la web');
+    await send.click();
+    await page.getByText('Estructura:',{exact:false}).first().waitFor();
+    const start=posts.length;
+    await prompt.fill('osea lo que quiero es que, utilices el tool y crees los archivos');
+    await send.click();
+    await permission.waitFor();
+    for(const name of Object.keys(site)) {
+      assert.ok((await permission.textContent()).includes(name));
+      assert.equal(fs.existsSync(`${directory}/${name}`),false);
+    }
+    await permission.getByRole('button',{name:'Permitir una vez',exact:true}).click();
+    await panel.getByText('Guardar style.css · Completada',{exact:true}).waitFor({timeout:8000});
+    for(const [name,text] of Object.entries(site)) assert.equal(fs.readFileSync(`${directory}/${name}`,'utf8'),text);
+    assert.deepEqual(posts.slice(start).map(post=>post.body.operation),Object.keys(site).flatMap(()=>['preview_shell','confirm','workspace_read']));
+    const savedCode=page.locator('.seiya-written-code').filter({hasText:'productos.html · Ver código guardado'}).last();
+    await savedCode.locator('summary').click();
+    await savedCode.locator('.seiya-line-added').first().waitFor();
+    assert.equal(await savedCode.locator('.seiya-line-added').count(),site['productos.html'].trimEnd().split('\n').length);
+    assert.equal(await savedCode.locator('pre code').textContent(),site['productos.html']);
+    assert.equal(await savedCode.locator('pre p').count(),0);
+    await savedCode.getByRole('button',{name:'Copiar código de productos.html'}).click();
+    assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),site['productos.html']);
+    await page.waitForFunction(()=>!busy && document.querySelector('#storageStatus').textContent.includes('guardado en SQLite'));
+    await page.reload();
+    const restored=page.locator('.seiya-written-code').filter({hasText:'productos.html · Leer código actual'}).last();
+    await restored.locator('summary').click();
+    await restored.locator('pre code').filter({hasText:'Productos'}).waitFor();
+    assert.equal(await restored.locator('pre code').textContent(),site['productos.html']);
+    assert.equal(await page.evaluate(()=>seiyaWorkspaceWriteIntent('No quiero que crees los archivos')),false);
+    assert.equal(await page.evaluate(()=>seiyaWorkspaceWriteIntent('¿Crees que estos archivos están bien?')),false);
   } finally { await browser.close(); }
 })().catch(error => {
   console.error(error.message.replaceAll(bootstrap,'[bootstrap]').replaceAll(pageUrl,'[page]'));

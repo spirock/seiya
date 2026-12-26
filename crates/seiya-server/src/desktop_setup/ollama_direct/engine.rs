@@ -19,14 +19,14 @@ pub(super) enum Source {
     Service(String),
     Local(Model),
 }
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, Deserialize)]
 pub(super) struct Model {
     path: PathBuf,
     alias: String,
     shards: Vec<Shard>,
     low_memory_cpu: bool,
 }
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, Deserialize)]
 struct Shard {
     device: u64,
     inode: u64,
@@ -119,23 +119,30 @@ impl Model {
         let mut model = tokio::task::spawn_blocking(move || Self::inspect(path))
             .await
             .map_err(|_| "llama_invalid_gguf")??;
-        let out = tokio::process::Command::new("/usr/sbin/sysctl")
-            .args(["-n", "hw.memsize"])
-            .env_clear()
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|_| "llama_memory")?;
-        let physical = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse()
-            .unwrap_or_default();
-        if !out.status.success() || !model.fits(physical) {
+        let physical = physical_memory().await?;
+        if !model.fits(physical) {
             return Err("llama_memory");
         }
         model.low_memory_cpu = physical <= (16u64 << 30) && model.alias == "Qwen3-8B-Q4_K_M";
         Ok(model)
     }
+}
+pub(super) async fn physical_memory() -> Result<u64, &'static str> {
+    let out = tokio::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "hw.memsize"])
+        .env_clear()
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|_| "llama_memory")?;
+    let physical = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or_default();
+    if !out.status.success() || physical == 0 {
+        return Err("llama_memory");
+    }
+    Ok(physical)
 }
 fn service(raw: &str) -> Option<String> {
     let url = reqwest::Url::parse(raw.trim()).ok()?;
@@ -181,12 +188,12 @@ pub(super) async fn discover() -> Vec<Value> {
                     })
             });
             let result = tokio::time::timeout(Duration::from_millis(1200), tags(http, url)).await;
-            let count = match result {
-                Ok(Ok(models)) => Some(models.len()),
+            let models = match result {
+                Ok(Ok(models)) => Some(models),
                 _ if installed => None,
                 _ => return None,
             };
-            Some(json!({"name":name,"url":url,"count":count}))
+            Some(json!({"name":name,"url":url,"count":models.as_ref().map(Vec::len),"models":models}))
         }
     }))
     .await;
@@ -196,12 +203,15 @@ pub(super) async fn discover() -> Vec<Value> {
 #[serde(deny_unknown_fields)]
 pub(super) struct Select {
     url: Option<String>,
+    local_file: Option<String>,
+    saved_file: Option<String>,
     #[serde(default)]
     use_detected: bool,
 }
 pub(super) async fn select(
     State(s): State<Arc<Setup>>,
     Extension(engines): Extension<Engines>,
+    Extension(history): Extension<history::History>,
     headers: HeaderMap,
     Json(input): Json<Select>,
 ) -> Response {
@@ -211,8 +221,14 @@ pub(super) async fn select(
     let Ok(_permit) = s.operation.clone().try_acquire_owned() else {
         return failure("operation_busy");
     };
+    let mut saved_file = input.saved_file.clone();
+    if input.saved_file.is_some()
+        && (input.url.is_some() || input.local_file.is_some() || input.use_detected)
+    {
+        return failure("llama_invalid_gguf");
+    }
     let (source, models) = if let Some(url) = input.url.as_deref() {
-        if input.use_detected {
+        if input.use_detected || input.local_file.is_some() {
             return failure("invalid_local_url");
         }
         let Some(endpoint) = service(url) else {
@@ -229,7 +245,36 @@ pub(super) async fn select(
         if let Err(e) = llamacpp_discovery::verified().await {
             return failure(e);
         }
-        let path = if input.use_detected {
+        let picked =
+            input.saved_file.is_none() && input.local_file.is_none() && !input.use_detected;
+        let mut expected = None;
+        let path = if let Some(id) = input.saved_file {
+            let Ok(id) = Uuid::parse_str(&id) else {
+                return failure("llama_model_changed");
+            };
+            let Ok(Some(value)) = history
+                .run(&s, move |db, port| db.selected_gguf(port, id))
+                .await
+            else {
+                return failure("llama_model_changed");
+            };
+            let Ok(saved) = serde_json::from_str::<Model>(&value) else {
+                return failure("llama_model_changed");
+            };
+            let path = saved.path.clone();
+            expected = Some(saved);
+            path
+        } else if let Some(file) = input.local_file {
+            let Some((_, path)) = engines
+                .files()
+                .await
+                .into_iter()
+                .find(|(name, _)| *name == file && !input.use_detected)
+            else {
+                return failure("llama_model_changed");
+            };
+            path
+        } else if input.use_detected {
             let Some(path) = engines.detected() else {
                 return failure("llama_model_changed");
             };
@@ -244,22 +289,96 @@ pub(super) async fn select(
             Ok(model) => model,
             Err(code) => return failure(code),
         };
+        if expected.is_some_and(|saved| saved != model) {
+            return failure("llama_model_changed");
+        }
+        if picked {
+            let Ok(value) = serde_json::to_string(&model) else {
+                return failure("llama_invalid_gguf");
+            };
+            let Ok(id) = history
+                .run(&s, move |db, port| db.remember_gguf(port, &value))
+                .await
+            else {
+                return failure("history_unavailable");
+            };
+            saved_file = Some(id);
+        }
         let models = vec![model.alias.clone()];
         (Source::Local(model), models)
     };
     if models.is_empty() {
         return failure("llama_no_models");
     }
-    let id = Uuid::new_v4().to_string();
     let mut list = engines.0.lock().await;
+    if let Some((id, _)) = list.iter().find(|(_, existing)| match (existing, &source) {
+        (Source::Service(a), Source::Service(b)) => a == b,
+        (Source::Local(a), Source::Local(b)) => a == b,
+        _ => false,
+    }) {
+        return Json(
+            json!({"engine":id,"models":models,"url":input.url.as_deref().and_then(service),"saved_file":saved_file}),
+        )
+        .into_response();
+    }
     if list.len() >= 64 {
         return failure("engine_limit");
     }
+    let id = Uuid::new_v4().to_string();
     list.insert(id.clone(), source);
-    Json(json!({"engine":id,"models":models,"url":input.url.as_deref().and_then(service)}))
+    Json(json!({"engine":id,"models":models,"url":input.url.as_deref().and_then(service),"saved_file":saved_file}))
         .into_response()
 }
 impl Engines {
+    // Restrict discovery to ~/models. Rebuild the allowlist on selection;
+    // no browser-provided path is ever passed to the filesystem.
+    pub(super) async fn files(&self) -> Vec<(String, PathBuf)> {
+        #[cfg(test)]
+        let root = self.1.as_ref().and_then(|p| p.parent()).map(PathBuf::from);
+        #[cfg(not(test))]
+        let root = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("models"));
+        let Some(root) = root else { return Vec::new() };
+        tokio::task::spawn_blocking(move || {
+            let mut found = Vec::new();
+            let mut pending = vec![(root.clone(), 0)];
+            let mut budget = 1024;
+            while let Some((dir, depth)) = pending.pop() {
+                if dir.canonicalize().ok().as_ref() != Some(&dir) {
+                    continue;
+                }
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.take(budget).flatten() {
+                    budget -= 1;
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    if kind.is_dir() && depth < 3 {
+                        pending.push((path, depth + 1));
+                    } else if kind.is_file()
+                        && path.extension().is_some_and(|v| v == "gguf")
+                        && Model::inspect(path.clone()).is_ok()
+                    {
+                        if let Some(name) = path.strip_prefix(&root).ok().and_then(|p| p.to_str()) {
+                            found.push((name.to_owned(), path));
+                        }
+                    }
+                }
+                if budget == 0 {
+                    break;
+                }
+            }
+            found.sort();
+            found
+        })
+        .await
+        .unwrap_or_default()
+    }
+    pub(super) fn is_worker(&self, source: &Source) -> bool {
+        matches!(source,Source::Local(model) if self.detected().as_ref()==Some(&model.path) && model.alias=="Qwen3-8B-Q4_K_M")
+    }
     pub(super) fn detected(&self) -> Option<PathBuf> {
         #[cfg(test)]
         let path = self.1.clone()?;
@@ -364,8 +483,11 @@ pub(super) async fn local<T, F: std::future::Future<Output = Result<T, End>>>(
     let lease = Coordination::portable(&home, &dir)
         .and_then(|c| c.acquire())
         .map_err(|_| error("llama_admission"))?;
-    if *shutdown.borrow() || memory()["pressure"] != 1 {
+    if *shutdown.borrow() {
         return Err(error("llama_admission"));
+    }
+    if memory()["pressure"] != 1 {
+        return Err(error("llama_memory"));
     }
     let root = PathBuf::from("/private/tmp").join(format!("seiya-{}", Uuid::new_v4()));
     std::fs::DirBuilder::new()

@@ -43,12 +43,14 @@ pub(super) async fn turn(
         stdin.write_all(input.to_string().as_bytes()).await.ok()?;
         drop(stdin);
         let mut bytes = Vec::new();
+        // Eight 32 KiB originals, including JSON escaping, plus the tool report.
+        const LIMIT: usize = 768 * 1024;
         stdout
-            .take(256 * 1024 + 1)
+            .take((LIMIT + 1) as u64)
             .read_to_end(&mut bytes)
             .await
             .ok()?;
-        if bytes.len() > 256 * 1024 || !child.wait().await.ok()?.success() {
+        if bytes.len() > LIMIT || !child.wait().await.ok()?.success() {
             return None;
         }
         let result: Value = serde_json::from_slice(&bytes).ok()?;

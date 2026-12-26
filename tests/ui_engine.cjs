@@ -71,6 +71,9 @@ const {bootstrap} = JSON.parse(fs.readFileSync(0,'utf8'));
     await page.locator('#prompt').fill('Borrador pendiente');
     await page.waitForFunction(()=>document.querySelector('#storageStatus').textContent.includes('guardado en SQLite'));
     await page.reload();
+    await page.waitForFunction(()=>seiyaModelAvailable && seiyaModel.value==='dos');
+    assert.equal(await page.locator('dialog.seiya-engine').count(),0);
+    await page.getByRole('button',{name:'Asignar modelos'}).click();
     await servers.selectOption('');
     await page.getByLabel('URL local OpenAI-compatible').waitFor();
     await page.getByLabel('URL local OpenAI-compatible').fill(`http://localhost:${api.address().port}`);
@@ -80,5 +83,86 @@ const {bootstrap} = JSON.parse(fs.readFileSync(0,'utf8'));
     await page.getByText('Seiya · respuesta detenida',{exact:true}).waitFor();
     assert.equal(await page.evaluate(()=>messages[1].content),'Respuesta de uno');
     assert.deepEqual(calls,['uno','dos']);
+    // Hold the worker stream open until a separate text-only chat has finished.
+    await page.route('**/api/llamacpp/status',route=>route.fulfill({json:{
+      detected:true,status:'binary_verified',files:['qwen3-8b/Qwen3-8B-Q4_K_M.gguf'],
+      services:[{name:'Ollama',url:'http://127.0.0.1:11434/v1',count:2,models:['gemma4:e2b-mlx','otro']}]
+    }}));
+    await page.route('**/api/engine',route=>route.fulfill({json:route.request().postDataJSON().local_file
+      ? {engine:'worker',models:['Qwen3-8B-Q4_K_M']}
+      : {engine:'mind',models:['gemma4:e2b-mlx','otro'],url:'http://127.0.0.1:11434/v1'}}));
+    await page.reload();
+    await page.getByText('No se pudo recuperar el motor guardado.',{exact:false}).first().waitFor({state:'attached'});
+    assert.equal(await page.locator('dialog.seiya-engine').count(),0);
+    await page.getByRole('button',{name:'Asignar modelos'}).click();
+    const mind=page.getByLabel('Orquestador',{exact:true}), worker=page.getByLabel('Trabajador',{exact:true});
+    const assign=page.getByRole('button',{name:'Usar estos modelos'});
+    await mind.selectOption({label:'otro · Ollama'});
+    await worker.selectOption({label:'otro · Ollama'});
+    assert.ok(await assign.isDisabled());
+    await worker.selectOption({label:'gemma4:e2b-mlx · Ollama'});
+    await assign.click();
+    await page.locator('dialog').waitFor({state:'detached'});
+    assert.equal(await page.getByLabel('Cerebro del chat').inputValue(),'otro');
+    await page.getByRole('button',{name:'Asignar modelos'}).click();
+    assert.equal(await worker.locator(':checked').textContent(),'gemma4:e2b-mlx · Ollama');
+    await mind.selectOption({label:'gemma4:e2b-mlx · Ollama'});
+    await worker.selectOption({label:'qwen3-8b/Qwen3-8B-Q4_K_M.gguf · GGUF'});
+    await assign.click();
+    await page.locator('dialog').waitFor({state:'detached'});
+    await page.evaluate(()=>seiyaHistory.flush());
+    await page.reload();
+    await page.waitForFunction(()=>seiyaModelAvailable && seiyaWorkerEngine==='worker');
+    assert.equal(await page.locator('dialog.seiya-engine').count(),0);
+    assert.equal(await page.getByLabel('Cerebro del chat').inputValue(),'gemma4:e2b-mlx');
+    assert.deepEqual(calls,['uno','dos']);
+    await page.evaluate(()=>{
+      activeChat().workspace={path:'/test',openCode:true};
+      seiyaComposerState();
+      const original=window.fetch;
+      window.pairCalls=[];
+      window.fetch=(url,options)=>{
+        if(url!=='api/ollama/chat') return original(url,options);
+        const body=JSON.parse(options.body);
+        pairCalls.push([body.engine,body.workflow??'chat',Boolean(body.assistant_tools)]);
+        if(!body.workflow && window.interruptWorker) window.interruptWorker();
+        const text={plan:'{"tasks":["Una tarea"]}',work:'Resultado',review:'{"decision":"complete"}'}[body.workflow]??'Hola desde Gemma';
+        return Promise.resolve(new Response(new ReadableStream({start(controller){
+          const send=value=>controller.enqueue(new TextEncoder().encode(JSON.stringify(value)+'\n'));
+          send({text});
+          function finish(){send({done:true});controller.close();}
+          if(body.workflow==='work' && window.yieldOnce){
+            window.yieldOnce=false;
+            window.interruptWorker=()=>{send({error:'worker_yielded'});controller.close();};
+          } else if(body.workflow==='work' && !window.interruptWorker) window.finishWorker=finish;
+          else finish();
+        }}),{headers:{'Content-Type':'application/x-ndjson'}}));
+      };
+    });
+    await page.getByLabel('Objetivo de trabajo').fill('Una tarea');
+    await page.getByText('Iniciar plan',{exact:true}).click();
+    await page.waitForFunction(()=>seiyaRunningPlan?.chatOpen);
+    await page.locator('#prompt').fill('Hola');
+    await page.locator('#send').click();
+    await page.getByText('Hola desde Gemma',{exact:false}).first().waitFor();
+    await page.waitForFunction(()=>!busy);
+    await page.evaluate(()=>finishWorker());
+    await page.waitForFunction(()=>activeChat().workflow.state==='done');
+    assert.deepEqual(await page.evaluate(()=>pairCalls),[
+      ['mind','plan',false],['worker','work',false],['mind','chat',false],['mind','review',false]
+    ]);
+    await page.getByText('Nuevo plan',{exact:true}).click();
+    await page.evaluate(()=>{window.yieldOnce=true;pairCalls.length=0;});
+    await page.getByLabel('Objetivo de trabajo').fill('Reanudar tarea');
+    await page.getByText('Iniciar plan',{exact:true}).click();
+    await page.waitForFunction(()=>seiyaRunningPlan?.chatOpen);
+    await page.locator('#prompt').fill('Otra pregunta');
+    await page.locator('#send').click();
+    await page.waitForFunction(()=>activeChat().workflow.state==='done');
+    assert.deepEqual(await page.evaluate(()=>pairCalls),[
+      ['mind','plan',false],['worker','work',false],['mind','chat',false],
+      ['worker','work',false],['mind','review',false]
+    ]);
+    assert.equal(await page.evaluate(()=>activeChat().workflow.tasks[0].result),'Resultado');
   } finally {await browser.close();api.close();}
 })().catch(err=>{console.error(err.message.replaceAll(bootstrap,'[bootstrap]'));process.exitCode=1;});

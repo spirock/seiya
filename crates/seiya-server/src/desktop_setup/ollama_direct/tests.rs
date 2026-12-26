@@ -11,6 +11,21 @@ use tower::ServiceExt;
 const MODEL: &str = "gemma4:26b";
 
 #[test]
+fn worker_yields_only_for_resource_constraints() {
+    let large = Some(32u64 << 30);
+    let small = Some(16u64 << 30);
+    assert_eq!(priority(large, Some(1), true, false), Priority::Parallel);
+    assert_eq!(priority(large, Some(1), false, false), Priority::Parallel);
+    assert_eq!(priority(large, Some(1), false, true), Priority::Wait);
+    assert_eq!(priority(large, None, false, false), Priority::Wait);
+    assert_eq!(priority(small, Some(1), true, false), Priority::Yield);
+    assert_eq!(priority(small, Some(1), false, false), Priority::Wait);
+    for level in [2, 4] {
+        assert_eq!(priority(large, Some(level), false, false), Priority::Yield);
+    }
+}
+
+#[test]
 fn fragmented_tool_is_only_decoded_at_finish() {
     let mut d = Decoder {
         file_tool: true,
@@ -162,13 +177,16 @@ async fn llama_openai_routes_use_one_v1_prefix_with_synthetic_stream() {
                 assert_eq!(input["model"], MODEL);
                 assert_eq!(input["stream"], true);
                 assert!(input.get("think").is_none());
+                assert!(input.get("reasoning_effort").is_none());
+                let processing = json!({"object":"chat.completion.chunk","model":MODEL,
+                    "choices":[{"delta":{"reasoning":"synthetic"},"finish_reason":null}]});
                 let part = json!({"object":"chat.completion.chunk","model":MODEL,
                     "choices":[{"delta":{"content":"Hola"},"finish_reason":null}]});
                 let end = json!({"object":"chat.completion.chunk","model":MODEL,
                     "choices":[{"delta":{},"finish_reason":"stop"}]});
                 (
                     [(header::CONTENT_TYPE, "text/event-stream")],
-                    format!("data: {part}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+                    format!("data: {processing}\n\ndata: {processing}\n\ndata: {part}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
                 )
             }),
         );
@@ -181,6 +199,7 @@ async fn llama_openai_routes_use_one_v1_prefix_with_synthetic_stream() {
         &client,
         &endpoint,
         Turn {
+            worker_chat: None,
             engine: None,
             receipt: None,
             model: MODEL.into(),
@@ -202,7 +221,11 @@ async fn llama_openai_routes_use_one_v1_prefix_with_synthetic_stream() {
         .collect();
     assert_eq!(
         events,
-        vec![json!({"stage":"connected"}), json!({"text":"Hola"})]
+        vec![
+            json!({"stage":"connected"}),
+            json!({"stage":"processing"}),
+            json!({"text":"Hola"})
+        ]
     );
     server.abort();
 }

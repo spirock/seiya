@@ -4,7 +4,7 @@ let messages = [], busy = false, blocked = false, nativeRunning = false, uncerta
 let soloId=crypto.randomUUID(), soloReceipt=null, storageFailed=false;
 function saveSolo() {
   if (storageFailed) return;
-  seiyaHistory.save({version:1,chats:[{id:soloId,messages,draft:$('prompt').value,receipt:soloReceipt}]});
+  seiyaHistory.save({version:1,chats:[{id:soloId,messages,draft:$('prompt').value,receipt:soloReceipt,engineConfig:seiyaDefaultEngine}]});
 }
 let preferredModel = new URLSearchParams(location.search).get('model');
 const errors = {
@@ -43,7 +43,7 @@ function showError(error, fallback) {
   if (error.message === 'ollama_direct_result_uncertain') uncertain = true;
   status(Object.hasOwn(errors,error.message) ? errors[error.message] : fallback);
 }
-async function refresh() {
+async function refresh(restore=false) {
   const response = await fetch('../api/ollama/models', {cache:'no-store', credentials:'same-origin', redirect:'error'});
   const data = await response.json().catch(() => null);
   if (data?.select_engine) {
@@ -51,12 +51,25 @@ async function refresh() {
     actions.open=false;
     blocked=!seiyaEngine;
     status('Elige el motor desde +.');
-    return seiyaChooseEngine('../','',()=>busy,result=>{
+    function apply(result,url,config){
       $('models').replaceChildren(...result.models.map(m=>new Option(m,m)));
+      $('models').value=config.model;
+      seiyaDefaultEngine=config;
       blocked=false;
       status('Motor seleccionado.');
+      saveSolo();
       display();
-    });
+    }
+    if(restore && seiyaDefaultEngine){
+      try {
+        const connection=await seiyaConnect('../',seiyaDefaultEngine);
+        apply(seiyaActivateEngine(connection),null,connection.config);
+      } catch {
+        status('Motor guardado no disponible. Revisa + → Cambiar motor.');
+      }
+      return;
+    }
+    return seiyaChooseEngine('../',seiyaDefaultEngine?.selection?.url,()=>busy,apply);
   }
   if (!response.ok || !Array.isArray(data?.models)) throw new Error('ollama_unavailable');
  const previous = preferredModel || $('models').value;
@@ -87,7 +100,11 @@ $('activate').onclick = () => run(async () => {
   await post('activate', {stop_native:true});
   await refresh();
 });
-$('models').onchange = () => { preferredModel = $('models').value; display(); };
+$('models').onchange = () => {
+  preferredModel = $('models').value;
+  if(seiyaDefaultEngine){seiyaDefaultEngine.model=preferredModel;saveSolo();}
+  display();
+};
 $('prompt').oninput = () => {saveSolo();display();};
 $('prompt').addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
@@ -173,10 +190,11 @@ run(async()=>{
   if(saved){
     soloId=saved.id;
     soloReceipt=saved.receipt;
+    seiyaDefaultEngine=saved.engineConfig;
     messages=saved.messages;
     $('prompt').value=saved.draft;
     for (const message of messages) line(message.role==='user'?'Tú':'Seiya',message.content);
   }
   $('prompt').disabled=false;
-  await refresh();
+  await refresh(true);
 },'Error al abrir el historial local.');

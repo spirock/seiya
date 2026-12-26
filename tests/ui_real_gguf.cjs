@@ -29,11 +29,103 @@ function sample(){
     page.setDefaultTimeout(15000);
     page.on('pageerror',e=>console.error(e.message));
     await page.goto(bootstrap);
+    if(['1','inventory','priority'].includes(process.env.SEIYA_TEST_PAIR)){
+      assert.deepEqual(sample().pids,[]);
+      monitor=setInterval(sample,1000);
+      await page.getByLabel('Orquestador',{exact:true}).selectOption({label:'gemma4:e2b-mlx · Ollama'});
+      await page.getByLabel('Trabajador',{exact:true}).selectOption({label:'Qwen3-8B-Q4_K_M.gguf · GGUF'});
+      await page.getByRole('button',{name:'Usar estos modelos'}).click();
+      await page.locator('dialog').waitFor({state:'detached'});
+      assert.equal(await page.getByLabel('Cerebro del chat').inputValue(),'gemma4:e2b-mlx');
+      if(process.env.SEIYA_TEST_PAIR==='inventory'){
+        // Existing chats only had the two role keys, preferred model and URL.
+        await page.evaluate(()=>{
+          delete activeChat().engineConfig;
+          seiyaDefaultEngine=undefined;
+          saveChats();
+          return seiyaHistory.flush();
+        });
+        await page.reload();
+        await page.waitForFunction(()=>seiyaModelAvailable && Boolean(seiyaWorkerEngine));
+        assert.equal(await page.locator('dialog.seiya-engine').count(),0);
+        assert.equal(await page.getByLabel('Cerebro del chat').inputValue(),'gemma4:e2b-mlx');
+        await page.getByRole('button',{name:'Asignar modelos'}).click();
+        const mind=page.getByLabel('Orquestador',{exact:true}), worker=page.getByLabel('Trabajador',{exact:true});
+        await worker.waitFor();
+        const models=await mind.locator('option').allTextContents();
+        assert.deepEqual(models.slice(1),(await worker.locator('option').allTextContents()).slice(1));
+        console.log(models.slice(1));
+        await mind.selectOption({label:'Qwen3-8B-Q4_K_M.gguf · GGUF'});
+        await worker.selectOption({label:'gemma4:e2b-mlx · Ollama'});
+        await page.getByRole('button',{name:'Usar estos modelos'}).click();
+        await page.locator('dialog').waitFor({state:'detached'});
+        assert.equal(await page.getByLabel('Cerebro del chat').inputValue(),'Qwen3-8B-Q4_K_M');
+        assert.equal(await page.evaluate(()=>seiyaRoles.workerName),'gemma4:e2b-mlx');
+        await page.getByRole('button',{name:'Asignar modelos'}).click();
+        await page.getByRole('button',{name:'Elegir GGUF de chat'}).click();
+        await page.locator('dialog').waitFor({state:'detached'});
+        await page.evaluate(()=>seiyaHistory.flush());
+        assert.ok(await page.evaluate(()=>activeChat().engineConfig.selection.saved_file));
+        await page.reload();
+        await page.waitForFunction(()=>seiyaModelAvailable && seiyaModel.value==='Qwen3-8B-Q4_K_M');
+        assert.equal(await page.locator('dialog.seiya-engine').count(),0);
+        assert.equal(await page.evaluate(()=>Boolean(seiyaWorkerEngine)),false);
+        assert.deepEqual(sample().pids,[]);
+        return;
+      }
+      await page.getByRole('button',{name:'Elegir workspace',exact:true}).click();
+      await page.getByText(`Workspace: ${directory}`,{exact:true}).first().waitFor();
+      await page.getByLabel('Objetivo de trabajo').fill('En una única tarea escribe una lista numerada de 35 animales con una frase sobre cada uno.');
+      const order=[];
+      page.on('request',req=>{
+        if(req.url().endsWith('/api/ollama/chat'))order.push(req.postDataJSON().workflow??'chat');
+      });
+      await page.getByText('Iniciar plan',{exact:true}).click();
+      await page.waitForFunction(()=>seiyaRunningPlan?.chatOpen || activeChat().workflow?.state==='paused',null,{timeout:120000});
+      assert.ok(await page.evaluate(()=>seiyaRunningPlan?.chatOpen),await page.evaluate(()=>activeChat().workflow.status));
+      await page.locator('#prompt').fill('Capital de España, solo el nombre.');
+      await page.locator('#send').click();
+      await page.waitForFunction(()=>!busy,null,{timeout:120000});
+      assert.match(await page.evaluate(()=>messages.at(-1)?.content ?? $('status').textContent),/Madrid/i);
+      if(process.env.SEIYA_TEST_PAIR==='priority'){
+        await page.waitForFunction(()=>!seiyaRunningPlan || seiyaRunningPlan.chatOpen,null,{timeout:30000});
+        console.log('Orden:',order);
+        assert.deepEqual(order.slice(0,4),['plan','work','chat','work']);
+      } else assert.ok(sample().pids.length===1,'Qwen debe seguir activo mientras responde Gemma');
+      await page.waitForFunction(()=>!seiyaRunningPlan,null,{timeout:180000});
+      const run=await page.evaluate(()=>activeChat().workflow);
+      console.log(run.status,run.tasks.map(t=>[t.model,t.result?.length,t.done]));
+      if(run.state!=='done' && process.env.SEIYA_TEST_PAIR==='priority') assert.match(run.status,/presión de memoria/);
+      else assert.equal(run.state,'done');
+      assert.deepEqual(sample().pids,[]);
+      return;
+    }
     const detected=page.getByRole('button',{name:'Usar Qwen3-8B local'});
     if(process.env.SEIYA_TEST_GGUF.endsWith('/Qwen3-8B-Q4_K_M.gguf')) await detected.click();
     else await page.getByText('Elegir GGUF de chat').click();
     await page.locator('dialog').waitFor({state:'detached'});
     console.log('Modelo:',await page.getByLabel('Cerebro del chat').inputValue());
+    if(process.env.SEIYA_TEST_INTENT==='1'){
+      await page.getByRole('button',{name:'Elegir workspace',exact:true}).click();
+      await page.getByText(`Workspace: ${directory}`,{exact:true}).first().waitFor();
+      const sampleFiles={'inicio.html':'<p>Prueba</p>\n','sitio.css':'p { color: blue; }\n'};
+      await page.evaluate(files=>{
+        const content=Object.entries(files).map(([name,text])=>`### \`${name}\`\n\`\`\`${name.split('.').pop()}\n${text}\`\`\``).join('\n');
+        messages.push({role:'user',content:'Prepara una web de ejemplo'},{role:'assistant',content});
+        saveChats();
+      },sampleFiles);
+      await page.locator('#prompt').fill('Déjamelo listo en la carpeta del proyecto, por favor.');
+      await page.locator('#send').click();
+      const permission=page.getByRole('region',{name:'Permiso de escritura'});
+      await permission.waitFor({timeout:90000});
+      assert.deepEqual(fs.readdirSync(directory),[]);
+      assert.match(await permission.textContent(),/inicio\.html, sitio\.css/);
+      await permission.getByRole('button',{name:'Permitir una vez',exact:true}).click();
+      await page.waitForFunction(()=>!busy);
+      for(const [name,text] of Object.entries(sampleFiles)) assert.equal(fs.readFileSync(`${directory}/${name}`,'utf8'),text);
+      console.log('Petición indirecta: dos archivos verificados en workspace temporal.');
+      return;
+    }
     if(process.env.SEIYA_TEST_STOP==='1'){
       await page.locator('#prompt').fill('Enumera los números del 1 al 200 con palabras, uno por línea.');
       await page.locator('#send').click();

@@ -593,7 +593,36 @@ async fn coding_turn(
     })
     .await;
     match result {
-        Ok(Ok(reply)) => Json(reply).into_response(),
+        Ok(Ok(mut reply)) => {
+            let before = reply
+                .as_object_mut()
+                .and_then(|r| r.remove("before"))
+                .unwrap_or_default();
+            // Return a bounded preview only for confirmed writes in the same workspace.
+            if let Some(paths) = reply["files"].as_array() {
+                if let Ok(workspace) = access.workspace.try_lock() {
+                    if let Some(selected) =
+                        workspace.chats.get(&chat).filter(|p| p.matches(project))
+                    {
+                        let previews: Vec<_> = paths
+                            .iter()
+                            .take(8)
+                            .filter_map(|path| {
+                                let path = path.as_str()?;
+                                let text = selected.read_workspace_file(path).ok()?;
+                                let changes = before[path]
+                                    .as_str()
+                                    .and_then(|old| TextFlow::changes(path, old, &text).ok())
+                                    .map(|mut diff| diff["changes"].take());
+                                Some(json!({"path":path,"text":text,"changes":changes}))
+                            })
+                            .collect();
+                        reply["previews"] = json!(previews);
+                    }
+                }
+            }
+            Json(reply).into_response()
+        }
         Ok(Err(code)) => fail(StatusCode::CONFLICT, code),
         Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "opencode_turn_uncertain"),
     }

@@ -1,6 +1,7 @@
 const seiyaOllamaStages = Object.freeze({
   waiting: 'Enviando la solicitud al motor…',
-  connected: 'Motor conectado. Esperando el primer texto…',
+  connected: 'Conectado. Esperando respuesta del modelo…',
+  processing: 'El modelo está procesando tu pregunta. Puedes pulsar Detener.',
 });
 
 // Keep reading until Seiya confirms cancellation and releases its model lease.
@@ -28,13 +29,22 @@ async function readChatReply(response,base,receipt,consume,onStage,onFile) {
       stop.textContent='Reintentar detener';
     }
   };
+  let waiting=true;
+  const timer=setTimeout(()=>{
+    if(waiting) onStage('El modelo lleva más de 20 s sin mostrar texto. Puedes detenerlo y elegir un modelo más pequeño.');
+  },20000);
   try {
-    await readReply(response,consume,onStage,onFile);
+    await readReply(response,part=>{
+      waiting=false;
+      clearTimeout(timer);
+      consume(part);
+    },onStage,onFile);
     return false;
   } catch(error) {
     if(error.message==='turn_stopped') return true;
     throw error;
   } finally {
+    clearTimeout(timer);
     stop.remove();
     send.style.display=previous;
   }

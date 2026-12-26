@@ -13,8 +13,8 @@ function seiyaCanWriteWorkspace(workspace) {
   return seiyaAllowed.has(workspace);
 }
 
-async function seiyaAskToWrite(workspace, prompt) {
-  if (await seiyaPermission(activeChat(),workspace)) return true;
+async function seiyaAskToWrite(workspace, prompt, inferred=false) {
+  if (await seiyaPermission(activeChat(),workspace) && !inferred) return true;
   return new Promise(resolve => {
     const card = document.createElement('section');
     card.className = 'seiya-file-card';
@@ -106,8 +106,99 @@ function seiyaFileMatchesWorkspace(file, selection) {
     && (!file.namedFolder || file.namedFolder === selection.path.split('/').at(-1));
 }
 
+// Keep source snapshots out of the model context and the persisted chat.
+const seiyaWrittenCode=new WeakMap();
+function seiyaShowChanges(code,changes){
+  code.className='seiya-diff';
+  const rows=document.createDocumentFragment();
+  for(const {kind,text} of changes){
+    for(const line of text.match(/[^\n]*\n|[^\n]+$/gu)??[]){
+      const row=document.createElement('span');
+      row.className=`seiya-line-${kind}`;
+      row.textContent=line;
+      rows.append(row);
+    }
+  }
+  code.replaceChildren(rows);
+}
+function seiyaRenderWrittenCode(bubble,message){
+  if(!message.content.startsWith('Guardé en el workspace:\n• ')) return;
+  const chat=activeChat(), workspace=chat?.workspace;
+  if(!workspace?.path) return;
+  const prefix=`• ${workspace.path.replace(/\/$/u,'')}/`;
+  const lines=message.content.split('\n');
+  const paths=[];
+  for(const line of lines.slice(1)){
+    if(!line.startsWith(prefix)) break;
+    const path=line.slice(prefix.length);
+    if(!path || path.split('/').some(part=>!part || part.startsWith('.'))) return;
+    paths.push(path);
+  }
+  if(!paths.length || paths.length>8) return;
+  bubble.lastChild.textContent=lines[0];
+  for(const path of paths){
+    const panel=document.createElement('details');
+    panel.className='seiya-written-code';
+    const summary=document.createElement('summary');
+    const filename=document.createElement('code');
+    filename.textContent=path;
+    filename.title=prefix.slice(2)+path;
+    const snapshot=seiyaWrittenCode.get(message)?.get(path);
+    let text=snapshot?.text;
+    const saved=typeof text==='string';
+    summary.append(filename,saved?' · Ver código guardado':' · Leer código actual');
+    const bar=document.createElement('div');
+    const caption=document.createElement('span');
+    caption.textContent=saved?'Al guardar':'Contenido actual del workspace';
+    const copy=seiyaCopyIcon('code');
+    copy.title='Copiar código';
+    copy.setAttribute('aria-label',`Copiar código de ${path}`);
+    copy.disabled=!saved;
+    copy.onclick=async()=>{
+      try { await navigator.clipboard.writeText(text); $('status').textContent='Código copiado.'; }
+      catch { $('status').textContent='No se pudo copiar el código.'; }
+    };
+    const pre=document.createElement('pre'), code=document.createElement('code');
+    code.textContent=text??'';
+    pre.tabIndex=0;
+    pre.append(code);
+    bar.append(caption,copy);
+    panel.append(summary,bar,pre);
+    let loading=false;
+    panel.ontoggle=async()=>{
+      if(!panel.open || loading) return;
+      if(saved){
+        if(snapshot.changes && !code.classList.contains('seiya-diff')) seiyaShowChanges(code,snapshot.changes);
+        return;
+      }
+      loading=true;
+      copy.disabled=true;
+      code.textContent='Leyendo…';
+      try {
+        if(activeChat()!==chat || chat.workspace?.id!==workspace.id) throw Error();
+        const result=await seiyaTextRequest({operation:'workspace_read',project:workspace.id,path,confirmed:true});
+        if(typeof result.text!=='string' || chat.workspace?.id!==workspace.id) throw Error();
+        code.textContent=text=result.text;
+        copy.disabled=false;
+      } catch {
+        code.textContent='No se pudo leer este archivo. Comprueba el workspace y el límite de 32 KiB.';
+      } finally { loading=false; }
+    };
+    bubble.append(panel);
+  }
+  const tail=lines.slice(paths.length+1).join('\n').trim();
+  const repeated=/^Herramientas de OpenCode: (write|edit)(?: → \1)+\.$/u.exec(tail);
+  if(repeated){
+    const detail=document.createElement('details'), summary=document.createElement('summary');
+    summary.textContent=`OpenCode · ${repeated[1]} × ${tail.split(' → ').length}`;
+    detail.append(summary,document.createTextNode(tail));
+    bubble.append(detail);
+  } else if(tail) bubble.append(document.createTextNode(tail));
+}
+
 function seiyaRenderChatMessage(message, previous) {
   const bubble = render(message.role, message.content);
+  if(message.role==='assistant') seiyaRenderWrittenCode(bubble,message);
   if (message.stopped) bubble.querySelector('.label').textContent='Seiya · respuesta detenida';
   if (message.role === 'assistant') seiyaAddCopyButton(bubble, () => message.content, 'top');
   const file = seiyaChatFile(message, previous);
@@ -118,11 +209,16 @@ function seiyaRenderChatMessage(message, previous) {
   if (message.role === 'assistant') seiyaAddCopyButton(bubble, () => message.content, 'bottom');
 }
 
-function seiyaAddCopyButton(bubble, value, position) {
+function seiyaCopyIcon(position) {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = `seiya-copy seiya-copy-${position}`;
   button.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>';
+  return button;
+}
+
+function seiyaAddCopyButton(bubble, value, position) {
+  const button=seiyaCopyIcon(position);
   const positionName = position === 'top' ? 'arriba' : 'abajo';
   const description = `Copiar respuesta (${positionName})`;
   button.setAttribute('aria-label',description);

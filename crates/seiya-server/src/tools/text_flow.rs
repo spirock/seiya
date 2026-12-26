@@ -153,7 +153,11 @@ impl TextFlow {
             .map_err(|_| "text_comparison_unavailable")
     }
 
-    fn changes(path: &str, before: &str, text: &str) -> Result<serde_json::Value, &'static str> {
+    pub(super) fn changes(
+        path: &str,
+        before: &str,
+        text: &str,
+    ) -> Result<serde_json::Value, &'static str> {
         use super::rune_diff::{diff, Op};
         let (old, new): (Vec<_>, Vec<_>) = (
             before.split_inclusive('\n').collect(),

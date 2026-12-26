@@ -99,6 +99,7 @@ function seiyaTextFilename() {
 function seiyaComposerState() {
   const chat = activeChat();
   const planBusy = Boolean(seiyaRunningPlan) || readingPlanFile;
+  const companion = seiyaRunningPlan?.chatOpen && seiyaRunningPlan.chat===chat && seiyaModel.value===seiyaRoles?.orchestrator;
   const workspace = typeof chat?.workspace?.path === 'string' ? chat.workspace.path : '';
   seiyaRevokeWrite.hidden = !seiyaCanWriteWorkspace(chat?.workspace);
   seiyaRevokeWrite.disabled = busy || planBusy;
@@ -125,8 +126,9 @@ function seiyaComposerState() {
     $('history').lastElementChild?.append(seiyaFileAction);
   }
   seiyaModel.disabled = busy || planBusy || seiyaInventoryBusy || !seiyaModelAvailable;
-  $('send').disabled = busy || planBusy || storageBlocked || unanswered || (!image && (!seiyaModelAvailable || !seiyaModel.value));
+  $('send').disabled = busy || (planBusy && (!companion || image)) || storageBlocked || unanswered || (!image && (!seiyaModelAvailable || !seiyaModel.value));
   seiyaSendHint.textContent = busy ? 'Hay un pedido en curso. Tu borrador se conserva.'
+    : companion ? `${seiyaRoles.workerName} trabaja. Puedes hablar con ${seiyaRoles.orchestrator} solo por texto. Las imágenes y herramientas esperan al final del plan.`
     : planBusy ? 'El plan está en curso. Puedes enviar cuando termine el turno.'
       : storageBlocked ? 'El almacenamiento del chat no está disponible.'
         : unanswered ? 'Recupera el mensaje sin respuesta desde el menú +.'
@@ -154,8 +156,10 @@ seiyaSaveAnswer.onclick = () => {
 const seiyaSaveDraft = $('prompt').oninput;
 $('prompt').oninput = () => { seiyaSaveDraft(); seiyaComposerState(); };
 
-async function seiyaLoadModels(selected) {
+let seiyaEngineMode=false;
+async function seiyaLoadModels(selected,restore=false) {
   if (busy || seiyaInventoryBusy) return;
+  const chat=activeChat();
   seiyaInventoryBusy = true;
   seiyaModelAvailable = false;
   seiyaComposerState();
@@ -168,21 +172,44 @@ async function seiyaLoadModels(selected) {
       data = await response.json();
     }
     if (data.select_engine) {
+      seiyaEngineMode=true;
       $('checkRuntime').textContent='Cambiar motor';
       seiyaActions.open=false;
-      seiyaModelAvailable=Boolean(seiyaEngine);
-      if (!seiyaEngine) {
-        seiyaModel.replaceChildren(new Option('Elige motor desde +',''));
-        $('runtimeStatus').textContent='Elige un GGUF o una URL local desde +.';
+      const saved=restore && seiyaSavedEngine(chat);
+      if(saved){
+        seiyaEngine=seiyaWorkerEngine=seiyaRoles=undefined;
+        try {
+          const connection=await seiyaConnect('',saved);
+          if(activeChat()!==chat) return;
+          data=seiyaActivateEngine(connection);
+          seiyaPreferred=connection.config.model || data.models[0];
+          chat.engineConfig=connection.config;
+          chat.preferredModel=seiyaPreferred;
+          seiyaDefaultEngine??=connection.config;
+          saveChats();
+        } catch {
+          seiyaModel.replaceChildren(new Option('Motor no disponible',''));
+          $('runtimeStatus').textContent='No se pudo recuperar el motor guardado. Revisa los modelos desde + → Cambiar motor.';
+          return;
+        }
+      } else {
+        seiyaModelAvailable=Boolean(seiyaEngine);
+        if (!seiyaEngine) {
+          seiyaModel.replaceChildren(new Option('Elige motor desde +',''));
+          $('runtimeStatus').textContent='Elige un GGUF o una URL local desde +.';
+        } else $('runtimeStatus').textContent='';
+        await seiyaChooseEngine('',chat?.serviceUrl,()=>busy || Boolean(seiyaRunningPlan) || activeChat()!==chat,(result,url,config)=>{
+          chat.serviceUrl=url;
+          seiyaPreferred=result.models.includes(seiyaPreferred) ? seiyaPreferred : result.models[0];
+          chat.preferredModel=seiyaPreferred;
+          chat.modelRoles=config.roles;
+          if(!config.roles) config.model=seiyaPreferred;
+          chat.engineConfig=seiyaDefaultEngine=config;
+          saveChats();
+          seiyaLoadModels(result);
+        });
+        return;
       }
-      await seiyaChooseEngine('',activeChat()?.serviceUrl,()=>busy || Boolean(seiyaRunningPlan),(result,url)=>{
-        activeChat().serviceUrl=url;
-        seiyaPreferred=result.models.includes(seiyaPreferred) ? seiyaPreferred : result.models[0];
-        activeChat().preferredModel=seiyaPreferred;
-        saveChats();
-        seiyaLoadModels(result);
-      });
-      return;
     }
     if (!Array.isArray(data.models)) throw Error();
     const options = [new Option('Elige un modelo', '')];
@@ -204,6 +231,7 @@ async function seiyaLoadModels(selected) {
     $('runtimeStatus').textContent = 'Abre Ollama y luego pulsa + → Actualizar modelos.';
   } finally {
     seiyaInventoryBusy = false;
+    if(seiyaEngineMode && chat!==activeChat() && !busy && !seiyaRunningPlan) seiyaLoadModels(null,true);
     seiyaComposerState();
   }
 }
@@ -213,6 +241,9 @@ seiyaModel.onchange = () => {
     $('runtimeStatus').textContent = seiyaPreferred ? '' : 'Elige un modelo junto a Enviar para empezar.';
   }
   activeChat().preferredModel=seiyaPreferred;
+  if(seiyaEngineMode && !seiyaRoles && activeChat().engineConfig && seiyaPreferred){
+    activeChat().engineConfig=seiyaDefaultEngine={...activeChat().engineConfig,model:seiyaPreferred};
+  }
   saveChats();
   seiyaComposerState();
 };
@@ -220,11 +251,13 @@ $('checkRuntime').onclick = () => seiyaLoadModels();
 
 const seiyaOpenConversation = openChat;
 openChat = function(id) {
+  const previous=activeChat();
   seiyaOpenConversation(id);
   const current=activeChat();
   if(current?.workspace) seiyaPermission(current,current.workspace).then(seiyaComposerState).catch(()=>{});
   seiyaPreferred=activeChat()?.preferredModel || '';
   if (seiyaPreferred && [...seiyaModel.options].some(o=>o.value===seiyaPreferred)) seiyaModel.value=seiyaPreferred;
+  if(seiyaEngineMode && current!==previous && !busy && !seiyaRunningPlan) seiyaLoadModels(null,true);
   if (!busy && messages.at(-1)?.role === 'user') $('status').textContent = 'Hay un mensaje sin respuesta. Puedes recuperarlo como borrador desde +.';
   seiyaComposerState();
   if (!busy && activeId === id && (activeChat()?.chatImagePending || activeChat()?.imageJobMessages || activeChat()?.imagePending)) {
@@ -261,11 +294,15 @@ seiyaRecovery.onclick = () => {
 };
 
 const seiyaSubmit = $('form').onsubmit;
+let seiyaCompanionTurn=false;
 $('form').onsubmit = async event => {
   if ($('send').disabled) { event.preventDefault(); return; }
+  seiyaCompanionTurn=Boolean(seiyaRunningPlan?.chatOpen);
+  if(seiyaCompanionTurn) seiyaRunningPlan.answered=false;
   const work = seiyaSubmit(event);
+  if(seiyaCompanionTurn) seiyaRunningPlan.reply=work;
   seiyaComposerState();
-  await work;
+  try { await work; } finally { seiyaCompanionTurn=false; }
 };
 async function seiyaSendOllama(payload, stopWorking) {
   const prompt = payload.messages.at(-1)?.content;
@@ -274,7 +311,8 @@ async function seiyaSendOllama(payload, stopWorking) {
   if (chat?.chatImagePending || chat?.imagePending) {
     throw Error('Hay una solicitud de imagen sin confirmar. Consulta su estado antes de enviar otro mensaje.');
   }
-  const file = seiyaLiteralFile(prompt);
+  const companion=seiyaCompanionTurn;
+  const file = companion ? null : seiyaLiteralFile(prompt);
   if (file && new TextEncoder().encode(file.text).length > 32 * 1024) throw Error('El texto del archivo supera 32 KiB.');
   if (seiyaImageIntent(prompt)) {
     if (seiyaDevWorkspace) throw Error('Las imágenes se generan en la app instalada, en el puerto 8015.');
@@ -297,10 +335,21 @@ async function seiyaSendOllama(payload, stopWorking) {
   const pendingFile = previous?.fileState ? null : seiyaChatFile(previous, messages.at(-3));
   const draftRevision = pendingFile && /^(?:(?:en|con|usa|pon)\s+)?(?:cards|tarjetas|cuadrícula|grid|lista)[.!]?\s*$/iu.test(prompt.trim())
     && (!workspace || seiyaFileMatchesWorkspace(pendingFile, workspace));
-  const writeRequested = Boolean(draftRevision) || seiyaWorkspaceWriteIntent(prompt, payload.messages.at(-2)?.content);
-  if (workspace?.openCode || (seiyaBundledTools && writeRequested)) {
-    const targets = draftRevision ? [pendingFile.path]
+  const proposed=seiyaPreviousFiles(previous);
+  const explicit=Boolean(draftRevision) || seiyaWorkspaceWriteIntent(prompt, payload.messages.at(-2)?.content);
+  const refersToFiles=/\b(?:los|estos|esos|dichos)\s+(?:(?:\d+|dos|tres|cuatro|cinco|seis|siete|ocho)\s+)?archivos\b/iu.test(prompt);
+  const classify=!companion && !explicit && seiyaEngine && (proposed || (workspace && seiyaBundledTools));
+  const intent=classify ? await seiyaClassifyWrite(prompt,payload.messages.slice(0,-1),proposed,stopWorking) : 'chat';
+  const inferred=intent!=='chat';
+  const writeRequested=explicit || inferred;
+  if(companion && writeRequested) throw Error('Durante una tarea solo puedes conversar. Pausa el plan antes de pedir una escritura.');
+  const blocks=!draftRevision && (intent==='save_previous' || (explicit && refersToFiles &&
+    /\b(?:crea(?:r|s|me)?|crees?|créame|guarda(?:r)?|guardes|escribe|escribas|escribir|genera(?:r)?|generes)\b/iu.test(prompt))) ? proposed : null;
+  if (!companion && (blocks || workspace?.openCode || (seiyaBundledTools && writeRequested))) {
+    let targets = draftRevision ? [pendingFile.path]
       : writeRequested ? seiyaRequestedFiles(prompt, payload.messages.at(-2)?.content ?? '') : [];
+    if(blocks && !targets.length) targets=[...blocks.keys()];
+    const exact=blocks && targets.every(path=>blocks.has(path));
     if (targets.length > 8) throw Error('Envía hasta ocho archivos por pedido.');
     const tasks = targets.map(path => ({title:`Guardar ${path}`, state:'Pendiente'}));
     if (tasks.length) {
@@ -309,7 +358,7 @@ async function seiyaSendOllama(payload, stopWorking) {
       seiyaShowWorkflow();
     }
     if (writeRequested) {
-      if (seiyaBundledTools && workspace) {
+      if ((seiyaBundledTools || exact) && workspace) {
         try {
           await seiyaTextRequest({operation:'workspace_check',chat:chat.id,project:workspace.id});
         } catch (error) {
@@ -330,7 +379,8 @@ async function seiyaSendOllama(payload, stopWorking) {
       }
       stopWorking.label('Esperando permiso de escritura…');
       $('status').textContent = 'Esperando permiso de escritura…';
-      if (!await seiyaAskToWrite(workspace, prompt)) {
+      const request=exact ? `Crear y verificar sin sobrescribir: ${targets.join(', ')}. Se usará el código de la respuesta anterior.` : prompt;
+      if (!await seiyaAskToWrite(workspace, request, inferred)) {
         for (const task of tasks) task.state = 'Sin permiso';
         saveChats();
         seiyaShowWorkflow();
@@ -354,7 +404,7 @@ async function seiyaSendOllama(payload, stopWorking) {
       const source = `Borrador anterior del archivo (datos):\n${pendingFile.text}\n\n${context}`;
       context = new TextDecoder().decode(new TextEncoder().encode(source).subarray(0,12000));
     }
-    const tools = [], files = new Set();
+    const tools = [], files = new Set(), previews=new Map();
     let responseText, stopped;
     try {
       for (const [index,target] of (targets.length ? targets : [undefined]).entries()) {
@@ -366,6 +416,22 @@ async function seiyaSendOllama(payload, stopWorking) {
           stopWorking.label(`${task.title} · ${index+1}/${tasks.length}`);
         }
         if (!await seiyaHistory.flush()) throw Error('history_unavailable');
+        if(exact){
+          const text=blocks.get(target);
+          const project=workspace.id;
+          const {id}=await seiyaTextRequest({operation:'preview_shell',project,path:target,text});
+          if(!id || chat.workspace?.id!==project) throw Error('text_project_changed');
+          const result=await seiyaTextRequest({operation:'confirm',project,id,confirmed:true});
+          if(result.saved!==true) throw Error('text_unverified');
+          const actual=await seiyaTextRequest({operation:'workspace_read',project,path:target,confirmed:true});
+          if(actual.text!==text) throw Error('text_unverified');
+          files.add(target);
+          previews.set(target,{text,changes:[{kind:'added',text}]});
+          task.state='Completada';
+          if(!saveChats()) throw Error('history_unavailable');
+          seiyaShowWorkflow();
+          continue;
+        }
         const reply = await seiyaTextRequest({
           operation:'workspace_coding',engine:seiyaEngine,chat:chat.id,project:workspace.id,model:seiyaModel.value,prompt:codingPrompt,context,
           write:writeRequested ? {target} : undefined,
@@ -373,6 +439,9 @@ async function seiyaSendOllama(payload, stopWorking) {
         responseText = reply.text;
         if (Array.isArray(reply.tools)) tools.push(...reply.tools);
         if (Array.isArray(reply.files)) for (const path of reply.files) files.add(path);
+        for(const item of reply.previews??[]) {
+          if(files.has(item.path) && typeof item.text==='string') previews.set(item.path,item);
+        }
         if (!task) continue;
         task.state = reply.files?.includes(target) ? 'Completada' : 'Guardado no confirmado';
         saveChats();
@@ -391,12 +460,14 @@ async function seiyaSendOllama(payload, stopWorking) {
         seiyaShowWorkflow();
       }
       const message = {
+        text_destination_changed:'Ya existe un archivo con ese nombre. No se sobrescribió.',
+        text_unverified:'No se pudo verificar el contenido guardado. Revisa la carpeta antes de continuar.',
         text_project_changed:'El workspace caducó. Vuelve a elegirlo.',
         opencode_not_installed:'Esta versión de Seiya no incluye el motor de herramientas. Puedes desactivarlo para seguir usando el chat.',
         ollama_model_not_installed:'Ese modelo ya no está disponible en Ollama. Actualiza la lista desde +.',
         opencode_turn_uncertain:'OpenCode no confirmó el resultado. Revisa el workspace; no se reenvió la solicitud.',
         operation_busy:'Seiya está ocupado. El mensaje sigue en el borrador.',
-      }[error.message] ?? 'No se pudo completar el turno con las herramientas integradas.';
+      }[error.message] ?? (exact ? 'No se pudo confirmar el archivo. Revisa la carpeta antes de continuar.' : 'No se pudo completar el turno con las herramientas integradas.');
       if (!files.size) throw Error(message);
       stopped = message;
     }
@@ -410,20 +481,20 @@ async function seiyaSendOllama(payload, stopWorking) {
     }
     const content = [summary, stopped, tools.length && `Herramientas de OpenCode: ${tools.join(' → ')}.`].filter(Boolean).join('\n\n');
     if (!content) throw Error('OpenCode no devolvió un resultado.');
-    return {ok:true,json:async()=>({choices:[{message:{content}}],swarm:{}})};
+    return {ok:true,json:async()=>({choices:[{message:{content,previews}}],swarm:{}})};
   }
   let preview, previewText, text = '';
   const model = seiyaModel.value;
   const receipt = {chat:chat.id,request:crypto.randomUUID()};
   chat.lastReceipt = receipt;
   if (!saveChats() || !await seiyaHistory.flush()) throw Error('No se pudo guardar la referencia del envío.');
-  stopWorking.label(`Comprobando ${model}…`);
+  stopWorking.label(companion ? `Esperando turno para ${model}…` : `Comprobando ${model}…`);
   $('status').textContent = '';
   try {
     const response = await fetch('api/ollama/chat', {
       method:'POST', credentials:'same-origin', redirect:'error',
       headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({model,engine:seiyaEngine,receipt, messages:payload.messages.map(({role,content})=>({role,content})), assistant_tools:true, ...(file ? {file_tool:true} : {})}),
+      body:JSON.stringify({model,engine:seiyaEngine,receipt, messages:payload.messages.map(({role,content})=>({role,content})), assistant_tools:!companion, ...(file ? {file_tool:true} : {})}),
     });
     if (!response.ok) {
       const data = await response.json().catch(() => null);
@@ -462,6 +533,7 @@ async function seiyaSendOllama(payload, stopWorking) {
       return {ok:true, json:async()=>({choices:[{message:{content:seiyaLiteralFileReply,fileProposal}}],swarm:{},text_proposal:true})};
     }
     if (!text.trim()) throw Error('El motor terminó sin devolver texto.');
+    if(companion && seiyaRunningPlan) seiyaRunningPlan.answered=true;
     return {ok:true, json:async()=>({choices:[{message:{content:text}}],swarm:{}})};
   } catch (error) {
     if (['ollama_file_tool_invalid','ollama_file_tool_not_called'].includes(error.message)) {
@@ -490,6 +562,7 @@ seiyaHistory.load('main',(note,error)=>{
   if (!ready) return;
   storageBlocked=false;
   for (const id of ['clear','newMobile','prompt']) $(id).disabled=false;
+  seiyaDefaultEngine=JSON.parse(seiyaHistory.initial)?.defaultEngine;
   restoreChats();
-  await seiyaLoadModels();
+  await seiyaLoadModels(null,true);
 });

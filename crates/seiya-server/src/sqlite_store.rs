@@ -26,6 +26,10 @@ fn migrate(connection: &Connection) -> Result<(), String> {
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS selected_gguf (
+                 port INTEGER NOT NULL, id TEXT NOT NULL, model TEXT NOT NULL,
+                 PRIMARY KEY(port,id), UNIQUE(port,model)
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS chat_history (
                  port INTEGER NOT NULL, surface TEXT NOT NULL,
                  revision INTEGER NOT NULL, snapshot TEXT NOT NULL,
@@ -79,6 +83,24 @@ fn migrate(connection: &Connection) -> Result<(), String> {
 }
 
 impl Store {
+    pub(crate) fn remember_gguf(&self, port: u16, model: &str) -> rusqlite::Result<String> {
+        self.0.execute("INSERT INTO selected_gguf(port,id,model) VALUES(?1,?2,?3) ON CONFLICT(port,model) DO NOTHING",(port,Uuid::new_v4().to_string(),model))?;
+        self.0.query_row(
+            "SELECT id FROM selected_gguf WHERE port=?1 AND model=?2",
+            (port, model),
+            |r| r.get(0),
+        )
+    }
+
+    pub(crate) fn selected_gguf(&self, port: u16, id: Uuid) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row(
+                "SELECT model FROM selected_gguf WHERE port=?1 AND id=?2",
+                (port, id.to_string()),
+                |r| r.get(0),
+            )
+            .optional()
+    }
     #[cfg(test)]
     pub(crate) fn memory() -> Self {
         let db = Connection::open_in_memory().unwrap();
@@ -349,6 +371,7 @@ mod tests {
         let root = root();
         let db = Store::open_at(&root, 8017).unwrap();
         assert!(db.save_history(8017, "main", 0, "draft").unwrap());
+        let selection = db.remember_gguf(8017, "model").unwrap();
         let path = PathBuf::from(db.path());
         assert!(db
             .receipt(8017, "a", "b", Some("received"))
@@ -359,6 +382,13 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let db = Store::open_at(&root, 8017).unwrap();
         assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(selection, db.remember_gguf(8017, "model").unwrap());
+        let id = Uuid::parse_str(&selection).unwrap();
+        assert_eq!(
+            db.selected_gguf(8017, id).unwrap().as_deref(),
+            Some("model")
+        );
+        assert_eq!(db.selected_gguf(8015, id).unwrap(), None);
         assert!(!db.save_history(8017, "main", 0, "old").unwrap());
         assert_eq!(db.history(8017, "main").unwrap(), (1, Some("draft".into())));
         assert_eq!(db.history(8015, "main").unwrap(), (0, None));

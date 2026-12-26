@@ -1,9 +1,10 @@
-// One local model turn at a time; access to a file is a separate user action.
+// Explicit role assignments override the legacy pool for new plans.
 const sessionPanel = document.createElement('section');
 sessionPanel.className = 'seiya-session';
 sessionPanel.setAttribute('aria-label','Sesión de trabajo');
 sessionPanel.innerHTML = `
   <h2>Sesión de trabajo</h2><p data-role="workspace"></p><p data-role="model"></p>
+  <button type="button" data-role="roles">Asignar modelos</button>
   <details><summary>Modelos de apoyo</summary><div data-role="workers"></div></details>
   <form><label>Objetivo de trabajo<textarea maxlength="4000" rows="3" required></textarea></label>
   <button data-role="start">Iniciar plan</button></form>
@@ -40,9 +41,9 @@ function seiyaShowWorkflow() {
   }));
   const locked = Boolean(seiyaRunningPlan) || readingPlanFile || busy || !seiyaModelAvailable || storageBlocked;
   if (panelChat !== chat) { panelChat = chat; sessionGoal.value = chat?.workflowGoal ?? ''; }
-  const models = Array.from(seiyaModel.options, option => option.value).filter(Boolean);
-  const selected = run?.workers ?? chat?.workflowWorkers ?? [];
-  const key = JSON.stringify([chat?.id, models, selected, Boolean(run)]);
+  const models = seiyaRoles ? [seiyaRoles.workerName] : Array.from(seiyaModel.options, option => option.value).filter(Boolean);
+  const selected = run?.workers ?? (seiyaWorkerEngine ? models : chat?.workflowWorkers ?? []);
+  const key = JSON.stringify([chat?.id, models, selected, Boolean(run),Boolean(seiyaRoles)]);
   if (key !== workerKey) {
     workerKey = key;
     const box = sessionField('workers');
@@ -53,7 +54,7 @@ function seiyaShowWorkflow() {
       checkbox.type = 'checkbox';
       checkbox.value = model;
       checkbox.checked = selected.includes(model);
-      checkbox.disabled = Boolean(run);
+      checkbox.disabled = Boolean(run || seiyaWorkerEngine);
       checkbox.onchange = () => {
         chat.workflowWorkers = [...box.querySelectorAll('input:checked')].map(input => input.value);
         saveChats();
@@ -64,7 +65,10 @@ function seiyaShowWorkflow() {
     if (!box.childNodes.length) box.textContent = 'Sin modelos de apoyo.';
   }
   sessionField('workspace').textContent = `Workspace: ${chat?.workspace?.path ?? 'Sin elegir'}`;
-  sessionField('model').textContent = `Orquestador: ${run?.orchestrator ?? (seiyaModel.value || 'Sin elegir')}`;
+  sessionField('roles').hidden=$('checkRuntime').textContent!=='Cambiar motor';
+  sessionField('roles').disabled=Boolean(seiyaRunningPlan) || readingPlanFile || busy || seiyaInventoryBusy;
+  sessionField('model').textContent = `Orquestador: ${run?.orchestrator ?? (seiyaModel.value || 'Sin elegir')}` +
+    (selected.length ? ` · Trabajador: ${selected.join(', ')}` : '');
   sessionGoal.form.hidden = Boolean(run);
   sessionField('start').disabled = locked || !seiyaModel.value || !chat?.workspace;
   sessionField('pause').hidden = !current;
@@ -115,6 +119,7 @@ function seiyaShowWorkflow() {
   }
 }
 
+sessionField('roles').onclick=()=>seiyaLoadModels();
 sessionGoal.oninput = () => {
   activeChat().workflowGoal = sessionGoal.value;
   saveChats();
@@ -125,7 +130,8 @@ sessionGoal.form.onsubmit = event => {
   const goal = sessionGoal.value.trim();
   if (!goal || sessionField('start').disabled) return;
   const workers = [...sessionField('workers').querySelectorAll('input:checked')].map(input => input.value);
-  chat.workflow = {goal, workspace:chat.workspace.path, orchestrator:seiyaModel.value, workers, tasks:[]};
+  chat.workflow = {goal, workspace:chat.workspace.path, orchestrator:seiyaModel.value, workers, paired:Boolean(seiyaRoles),
+    roles:seiyaRoles ? {mind:seiyaRoles.mind,worker:seiyaRoles.worker} : undefined, tasks:[]};
   seiyaRunWorkflow(chat);
 };
 sessionField('pause').onclick = () => { if (seiyaRunningPlan) seiyaRunningPlan.pause = true; seiyaShowWorkflow(); };
@@ -178,14 +184,36 @@ questionAllow.onclick = async () => {
 };
 
 async function seiyaWorkflowTurn(model, workflow, details) {
+  const control=seiyaRunningPlan;
+  const paired=control.chat.workflow.paired && workflow==='work';
   const response = await fetch('api/ollama/chat', {
     method:'POST', credentials:'same-origin', redirect:'error',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({model, engine:seiyaEngine, workflow, messages:[{role:'user',content:JSON.stringify(details)}]}),
+    body:JSON.stringify({model, engine:paired?seiyaWorkerEngine:seiyaEngine,
+      ...(paired?{worker_chat:control.chat.id}:{}), workflow, messages:[{role:'user',content:JSON.stringify(details)}]}),
   });
   if (!response.ok) throw Error((await response.json().catch(() => null))?.error ?? 'workflow_unavailable');
   let text = '';
-  await readReply(response, part => { text += part; });
+  if(paired){
+    control.reply=null;
+    control.chatOpen=true;
+    seiyaComposerState();
+  }
+  try {
+    await readReply(response, part => { text += part; });
+  } catch(error) {
+    if(error.message==='worker_yielded' && control.reply){
+      control.chat.workflow.status='Tarea pausada para responder a tu pregunta.';
+      seiyaShowWorkflow();
+    }
+    throw error;
+  } finally {
+    if(paired){
+      control.chatOpen=false;
+      seiyaComposerState();
+      await control.reply;
+    }
+  }
   if (!text.trim() || new TextEncoder().encode(text).length > 16000) throw Error('workflow_invalid');
   return text;
 }
@@ -207,6 +235,9 @@ async function seiyaRunWorkflow(chat, approvedFile) {
   }
   try {
     checkWorkspace();
+    if(run.paired && (!seiyaWorkerEngine || seiyaRoles?.orchestrator!==run.orchestrator ||
+        seiyaRoles.workerName!==run.workers[0] || (run.roles &&
+        (seiyaRoles.mind!==run.roles.mind || seiyaRoles.worker!==run.roles.worker)))) throw Error('pair_missing');
     if (!run.tasks.length) {
       await persist('El orquestador está preparando el plan…');
       const {tasks} = JSON.parse(await seiyaWorkflowTurn(run.orchestrator,'plan',{objetivo:run.goal}));
@@ -227,8 +258,18 @@ async function seiyaRunWorkflow(chat, approvedFile) {
         decisiones:task.decisions ?? [],
       };
       if (!task.result) {
-        await persist(`Tarea ${index+1}/${run.tasks.length} · ${task.model} está trabajando…`);
-        task.result = await seiyaWorkflowTurn(task.model,'work',{...context,archivo_autorizado:approvedFile});
+        while(!task.result && !control.pause){
+          checkWorkspace();
+          await persist(`Tarea ${index+1}/${run.tasks.length} · ${task.model} está trabajando…`);
+          try {
+            task.result = await seiyaWorkflowTurn(task.model,'work',{...context,archivo_autorizado:approvedFile});
+          } catch(error) {
+            // Only replay a confirmed interruption of this text-only work step.
+            if(error.message!=='worker_yielded' || !control.reply || !control.answered ||
+              approvedFile || storageBlocked || activeChat()!==chat) throw error;
+          }
+        }
+        if(!task.result) break;
         approvedFile = undefined;
         await persist(`Tarea ${index+1} preparada para revisión.`);
       }
@@ -259,6 +300,10 @@ async function seiyaRunWorkflow(chat, approvedFile) {
     run.state = 'paused';
     run.status = {
       workflow_storage:'No se pudo guardar el plan.',
+      pair_missing:'Vuelve a asignar los modelos originales de este plan para continuar.',
+      llama_memory:'Plan pausado por presión de memoria.',
+      worker_yielded:'Tarea pausada. Pulsa Continuar plan para retomarla.',
+      llama_admission:'No se pudo reservar el motor local. El plan quedó pausado.',
       workflow_workspace:'El workspace cambió. Selecciona de nuevo el workspace del plan para continuar.',
       workflow_limit:'Esta tarea sigue bloqueada. Revisa el objetivo antes de empezar otro plan.',
       operation_busy:'Seiya está ocupado. Puedes continuar el plan cuando termine.',

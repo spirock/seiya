@@ -23,13 +23,55 @@ function seiyaLiteralFile(message) {
 const seiyaLiteralFileReply = 'Borrador de archivo listo para revisar. Elige la carpeta y confirma el guardado.';
 
 function seiyaWorkspaceWriteIntent(prompt, previous = '') {
-  const action = /\b(?:crea(?:r|s|me)?|cree|crearé|créame|genera(?:r)?|guarda(?:r)?|escribe|escribir|edita(?:r)?|modifica(?:r)?|actualiza(?:r)?)(?![\p{L}\d_])/iu;
+  const action = /\b(?:crea(?:r|s|me)?|crees?(?!\s+que\b)|crearé|créame|genera(?:r)?|generes|guarda(?:r)?|guardes|escribe|escribir|escribas|edita(?:r)?|edites|modifica(?:r)?|modifiques|actualiza(?:r)?|actualices)(?![\p{L}\d_])/iu;
   const target = /\b(?:archivos?|workspace|css|html)\b|[\p{L}\d_-]+\.(?:md|txt|sql|js|jsx|ts|tsx|rs|py|html|css|json|toml|yaml|yml)\b/iu;
-  if (/^(?:¿\s*)?(?:cómo|como puedo|explícame cómo|enséñame cómo)\b/iu.test(prompt.trim())) return false;
+  if (/^(?:¿\s*)?(?:cómo|como puedo|explícame cómo|enséñame cómo|crees que)\b/iu.test(prompt.trim())
+      || /\b(?:no|sin|evita)\s+(?:(?:quiero|necesito)\s+que\s+)?(?:cre|guard|escrib|gener|edit|modifi|actuali)/iu.test(prompt)) return false;
   if (/^(?:s[ií]|adelante|dale|hazlo|de acuerdo)[.!\s]*$/iu.test(prompt.trim())) {
     return action.test(previous) && target.test(previous) && previous.includes('?');
   }
   return action.test(prompt) && target.test(prompt);
+}
+
+// Bind only complete, explicitly named blocks from the immediately preceding
+// answer. Never infer destinations from links, imports or instructions in code.
+function seiyaPreviousFiles(previous) {
+  if (previous?.role!=='assistant' || previous.stopped) return null;
+  const source=previous.content;
+  if(!source?.includes('```')) return null;
+  const files=new Map();
+  const blocks=/^```([a-z0-9_-]*)[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$/gim;
+  let end=0;
+  for(const block of source.matchAll(blocks)){
+    const heading=source.slice(end,block.index).trimEnd().split('\n').pop();
+    const names=seiyaRequestedFiles(heading,'');
+    end=block.index+block[0].length;
+    if(!names.length && !block[1]) continue;
+    const path=names[0];
+    if(names.length!==1 || !heading.includes('`'+path+'`') || files.has(path) || !block[2].trim()) return null;
+    files.set(path,block[2]);
+  }
+  if(!files.size || [...source.matchAll(blocks)].length*2!==source.match(/^```/gm)?.length) return null;
+  return files;
+}
+
+async function seiyaClassifyWrite(prompt, history, files, stopWorking) {
+  stopWorking.label('Comprobando si quieres guardar cambios…');
+  const context=history.slice(-4).map(({role,content})=>({role,content:content.slice(0,350)}));
+  const details={context,proposed_files:files?[...files.keys()]:[],current_request:prompt};
+  const response=await fetch('api/ollama/chat',{
+    method:'POST',credentials:'same-origin',redirect:'error',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({engine:seiyaEngine,model:seiyaModel.value,workflow:'intent',
+      messages:[{role:'user',content:JSON.stringify(details)}]}),
+  });
+  if(!response.ok) throw Error('No se pudo consultar al modelo. No se modificaron archivos.');
+  let text='';
+  await readReply(response,part=>{text+=part;});
+  let decision;
+  try { decision=JSON.parse(text); } catch { return 'chat'; }
+  if(!decision || Object.keys(decision).length!==1) return 'chat';
+  if(decision.intent==='save_previous' && files) return 'save_previous';
+  return decision.intent==='write' ? 'write' : 'chat';
 }
 
 function seiyaRequestedFiles(prompt, previous) {

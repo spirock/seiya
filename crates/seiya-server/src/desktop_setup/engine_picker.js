@@ -1,5 +1,48 @@
 // Only opaque server-issued identifiers travel with a turn.
-let seiyaEngine;
+let seiyaEngine, seiyaWorkerEngine, seiyaRoles, seiyaDefaultEngine;
+
+// Engine IDs expire with the server process. Revalidate the selection without
+// opening the native file chooser, launching a model or submitting a turn.
+async function seiyaConnect(base, config, manual=false) {
+  async function register(body){
+    if(!manual && !(body?.url || body?.local_file || body?.saved_file || body?.use_detected===true))
+      throw Error('missing');
+    const response=await fetch(base+'api/engine',{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const data=await response.json();
+    if(!response.ok || !data.engine || !data.models?.length) throw Error(data.error);
+    return data;
+  }
+  const pair=config.roles;
+  const [body,model]=pair ? JSON.parse(pair.mind) : [config.selection,config.model];
+  const data=await register(body);
+  if(model && !data.models.includes(model)) throw Error('missing');
+  let task,roles;
+  if(pair){
+    const [target,name]=JSON.parse(pair.worker);
+    task=body.url && body.url===target.url ? data : await register(target);
+    if(name && !task.models.includes(name)) throw Error('missing');
+    roles={...pair,orchestrator:model??data.models[0],workerName:name??task.models[0]};
+    data.models=[roles.orchestrator];
+  }
+  const selection=data.saved_file ? {saved_file:data.saved_file} : data.url ? {url:data.url} : body;
+  return {data,roles,worker:task?.engine,config:pair?{roles:pair}:{selection,model:model||data.models[0]}};
+}
+
+function seiyaActivateEngine(connection){
+  seiyaEngine=connection.data.engine;
+  seiyaWorkerEngine=connection.worker;
+  seiyaRoles=connection.roles;
+  return connection.data;
+}
+
+function seiyaSavedEngine(chat){
+  if(chat?.engineConfig) return chat.engineConfig;
+  if(chat?.modelRoles?.mind && chat.modelRoles.worker) return {roles:chat.modelRoles};
+  if(chat?.serviceUrl) return {selection:{url:chat.serviceUrl},model:chat.preferredModel};
+  if(chat?.preferredModel==='Qwen3-8B-Q4_K_M') return {selection:{use_detected:true},model:chat.preferredModel};
+  return seiyaDefaultEngine;
+}
 async function seiyaChooseEngine(base, previous, locked, apply) {
   const dialog = document.createElement('dialog');
   dialog.style.cssText='width:min(34rem,92vw);box-sizing:border-box;border:1px solid #7778;border-radius:16px;padding:1.3rem;background:Canvas;color:CanvasText';
@@ -79,6 +122,55 @@ async function seiyaChooseEngine(base, previous, locked, apply) {
   if (!detected.hidden) detected.focus();
   gguf.disabled = !verified;
   const services=Array.isArray(probe?.services)?probe.services:[];
+  const catalog=[];
+  const roles=document.createElement('fieldset');
+  roles.style.cssText='min-width:0;margin:1rem 0;border:1px solid #8886;border-radius:10px';
+  const legend=document.createElement('legend');
+  legend.textContent='Modelos descargados';
+  roles.append(legend);
+  function role(label,help){
+    const field=document.createElement('label');
+    const list=document.createElement('select');
+    list.setAttribute('aria-label',label);
+    list.append(new Option(help,''));
+    field.append(label,list);
+    roles.append(field);
+    return list;
+  }
+  const mind=role('Orquestador','Elige quién conversa, planifica y revisa');
+  const worker=role('Trabajador','Elige quién ejecuta las tareas');
+  const info=document.createElement('p');
+  info.setAttribute('role','status');
+  const pair=button('Usar estos modelos',()=>select(null,true));
+  roles.append(info,pair);
+  function addModel(label,body,model){
+    const key=JSON.stringify([body,model]);
+    if(catalog.some(item=>item.key===key)) return;
+    catalog.push({key,body,model});
+    for(const list of [mind,worker]) list.append(new Option(label,key));
+  }
+  for(const service of services){
+    for(const model of service.models??[]) addModel(`${model} · ${service.name}`,{url:service.url},model);
+  }
+  if(verified) for(const file of probe.files??[]){
+    addModel(`${file} · GGUF`,{local_file:file},null);
+  }
+  const picked=list=>catalog.find(item=>item.key===list.value);
+  function updateRoles(){
+    const a=picked(mind), b=picked(worker);
+    pair.disabled=!a || !b || a===b;
+    info.textContent=!a || !b ? 'Elige dos modelos. Asignar roles no carga los pesos.'
+      : a===b ? 'Elige un modelo distinto para cada rol.'
+      : 'Puedes preguntar durante una tarea. Si falta memoria, el trabajador cede el turno y reinicia esa tarea después de la respuesta.';
+  }
+  if(!base && catalog.length){
+    const previousRoles=activeChat()?.modelRoles;
+    mind.value=previousRoles?.mind??'';
+    worker.value=previousRoles?.worker??'';
+    mind.onchange=worker.onchange=updateRoles;
+    updateRoles();
+    note.after(roles);
+  }
   for(const service of services){
     const state=service.count===null?' · sin conexión':service.count===0?' · sin modelos':'';
     const option=new Option(`${service.name} — ${service.url}${state}`,service.url);
@@ -105,21 +197,22 @@ async function seiyaChooseEngine(base, previous, locked, apply) {
     : verified
     ? 'llama-server verificado. La compatibilidad del GGUF se comprobará al cargarlo.'
     : 'No se pudo verificar llama-server. Puedes conectar un servidor OpenAI-compatible local.';
-  async function select(body) {
+  async function select(body,paired=false) {
     if (locked()) return;
-    detected.disabled = gguf.disabled = url.disabled = input.disabled = servers.disabled = true;
+    roles.disabled=true;
+    pair.disabled = detected.disabled = gguf.disabled = url.disabled = input.disabled = servers.disabled = true;
     note.textContent = 'Comprobando selección…';
     try {
-      const response = await fetch(base+'api/engine',{...options,method:'POST',
-        headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-      const data = await response.json();
-      if (!response.ok || !data.engine || !data.models?.length) throw Error(data.error);
+      const a=picked(mind), b=picked(worker);
+      const config=paired ? {roles:{mind:a.key,worker:b.key}} : {selection:body};
+      const connection=await seiyaConnect(base,config,true);
       if (!dialog.open || locked()) return;
-      seiyaEngine = data.engine;
-      apply(data,data.url || '');
+      const data=seiyaActivateEngine(connection);
+      apply(data,data.url || '',connection.config);
       dialog.close();
     } catch (error) {
       note.textContent = error.message === 'picker_cancelled' ? 'Selección cancelada.'
+        : paired ? 'No se pudieron validar ambos modelos. Vuelve a abrir el selector para actualizar la lista.'
         : error.message === 'picker_timeout' ? 'Se agotó el tiempo para elegir el archivo. Vuelve a intentarlo.'
         : error.message === 'picker_unavailable' ? 'macOS no pudo abrir el selector de archivos.'
         : error.message === 'llama_model_changed' ? 'El modelo ya no está en la carpeta detectada. Elige el archivo GGUF.'
@@ -128,8 +221,10 @@ async function seiyaChooseEngine(base, previous, locked, apply) {
         : body.url !== undefined ? 'Comprueba la URL http://127.0.0.1:puerto/v1 y la lista de modelos.'
           : 'No se pudo abrir el GGUF. Elige un archivo local compatible.';
     } finally {
+      roles.disabled=false;
       gguf.disabled = !verified;
-      detected.disabled = input.disabled = servers.disabled = false;
+      pair.disabled = detected.disabled = input.disabled = servers.disabled = false;
+      updateRoles();
       showServer();
     }
   }
