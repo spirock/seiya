@@ -39,6 +39,7 @@ enum Frame {
     },
     #[cfg(target_os = "macos")]
     WorkspaceCheck {
+        remember: Option<bool>,
         #[serde(deserialize_with = "identifier")]
         chat: Uuid,
         #[serde(deserialize_with = "identifier")]
@@ -52,6 +53,7 @@ enum Frame {
     },
     #[cfg(target_os = "macos")]
     WorkspaceCoding {
+        engine: String,
         #[serde(deserialize_with = "identifier")]
         chat: Uuid,
         #[serde(deserialize_with = "identifier")]
@@ -221,6 +223,8 @@ fn fixture(
     build(Access {
         workspace: Arc::new(Mutex::new(Workspace {
             session: Uuid::new_v4(),
+            #[cfg(target_os = "macos")]
+            store: Some(crate::sqlite_store::Store::memory()),
             ..Workspace::default()
         })),
         origin,
@@ -299,6 +303,9 @@ fn fail(status: StatusCode, code: &'static str) -> Response {
 
 async fn action(
     State(access): State<Access>,
+    #[cfg(target_os = "macos")] engines: Option<
+        axum::Extension<crate::desktop_setup::ollama_direct::engine::Engines>,
+    >,
     headers: HeaderMap,
     Json(frame): Json<Frame>,
 ) -> Response {
@@ -307,6 +314,7 @@ async fn action(
     }
     #[cfg(target_os = "macos")]
     if let Frame::WorkspaceCoding {
+        engine,
         chat,
         project,
         model,
@@ -315,7 +323,19 @@ async fn action(
         write,
     } = frame
     {
-        return coding_turn(access, chat, project, model, prompt, context, write).await;
+        let Some(axum::Extension(engines)) = engines else {
+            return fail(StatusCode::CONFLICT, "engine_required");
+        };
+        return coding_turn(
+            access,
+            chat,
+            project,
+            (engines, engine, model),
+            prompt,
+            context,
+            write,
+        )
+        .await;
     }
     let Ok(mut workspace) = access.workspace.clone().try_lock_owned() else {
         return fail(StatusCode::CONFLICT, "text_busy");
@@ -381,7 +401,13 @@ fn dispatch(workspace: &mut Workspace, frame: Frame, chosen: Option<PathBuf>) ->
                     let store = workspace.store.as_ref().ok_or("text_workspace_storage")?;
                     let selection = project.saved_workspace()?;
                     store
-                        .save_workspace(workspace.port, chat, &selection.id, &selection.path)
+                        .save_workspace(
+                            workspace.port,
+                            chat,
+                            &selection.id,
+                            &selection.path,
+                            (selection.device, selection.inode),
+                        )
                         .map_err(|_| "text_workspace_storage")?;
                 }
                 let selection = project.selection();
@@ -389,14 +415,30 @@ fn dispatch(workspace: &mut Workspace, frame: Frame, chosen: Option<PathBuf>) ->
                 return Ok(json!({"project":selection}));
             }
             #[cfg(target_os = "macos")]
-            Frame::WorkspaceCheck { chat, project } => {
+            Frame::WorkspaceCheck {
+                chat,
+                project,
+                remember,
+            } => {
                 let selected = workspace
                     .chats
                     .get(&chat)
                     .filter(|candidate| candidate.matches(project))
                     .ok_or("text_project_changed")?;
                 selected.terminal_directory()?;
-                return Ok(json!({"ready":true}));
+                let store = workspace.store.as_ref().ok_or("text_workspace_storage")?;
+                let id = project.to_string();
+                if let Some(allow) = remember {
+                    store
+                        .save_permission(workspace.port, &id, if allow { "allow" } else { "deny" })
+                        .map_err(|_| "text_workspace_storage")?;
+                }
+                let allowed = store
+                    .load_permission(workspace.port, &id)
+                    .map_err(|_| "text_workspace_storage")?
+                    .as_deref()
+                    == Some("allow");
+                return Ok(json!({"ready":true,"allowed":allowed}));
             }
             #[cfg(target_os = "macos")]
             Frame::WorkspaceCoding { .. } => return Err("opencode_invalid_request"),
@@ -487,7 +529,11 @@ async fn coding_turn(
     access: Access,
     chat: Uuid,
     project: Uuid,
-    model: String,
+    (engines, engine, model): (
+        crate::desktop_setup::ollama_direct::engine::Engines,
+        String,
+        String,
+    ),
     prompt: String,
     context: String,
     write: Option<CodingWrite>,
@@ -530,17 +576,20 @@ async fn coding_turn(
     };
     let result = tokio::spawn(async move {
         let _inference = inference;
-        crate::desktop_setup::ollama_direct::require_local_model(&model).await?;
         let target = write.as_ref().and_then(|write| write.target.as_deref());
-        super::opencode_web::turn(
-            &directory,
-            &model,
-            &prompt,
-            &context,
-            write.is_some(),
-            target,
-        )
-        .await
+        engines
+            .coding(&engine, &model, access.shutdown, |url, socket| {
+                super::opencode_web::turn(
+                    &directory,
+                    &model,
+                    &prompt,
+                    &context,
+                    write.is_some(),
+                    target,
+                    (url, socket),
+                )
+            })
+            .await
     })
     .await;
     match result {

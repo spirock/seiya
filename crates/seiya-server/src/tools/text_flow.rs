@@ -660,6 +660,10 @@ async fn playwright_text_creation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router = super::text_web::fixture_router(format!("http://{address}"), root.clone());
+    let router = router.route(
+        "/",
+        axum::routing::get(|| async { axum::response::Html("<title>Seiya</title>") }),
+    );
     let (app, bootstrap, home) = crate::pair_trial::access::desktop_shell(address, router);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut node = Command::new("node")

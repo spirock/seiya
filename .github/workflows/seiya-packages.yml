@@ -2,6 +2,11 @@ name: Seiya packages
 
 on:
   workflow_dispatch:
+    inputs:
+      packages:
+        description: Build installers and upload package artifacts
+        type: boolean
+        default: false
   push:
     paths:
       - 'swarm-app/**'
@@ -43,6 +48,10 @@ jobs:
       - run: cargo test --locked -p seiya-observe --lib image::artifact::tests
       - run: cargo test --locked -p seiya-server --lib actual_decoder_accepts_synthetic_png_and_rejects_corruption_without_models
       - run: cargo test --locked -p seiya-server --lib local_models::pool::tests::image_cases
+      - if: runner.os == 'macOS'
+        run: cargo test --locked -p seiya-server --lib
+      - if: runner.os == 'Windows'
+        run: cargo test --locked -p seiya-server --test cli --test config --test windows_package
 
   contracts:
     runs-on: ubuntu-latest
@@ -64,8 +73,12 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: make test-image-ui
+      - run: python3 -m unittest discover -s tests -q
+        working-directory: swarm-app
 
   build:
+    if: github.event_name == 'workflow_dispatch' && inputs.packages
+    needs: [contracts, portable-png]
     strategy:
       fail-fast: false
       matrix:
@@ -132,7 +145,8 @@ jobs:
       - name: Build Rust macOS package and disk image (unsigned)
         if: runner.os == 'macOS'
         run: |
-          python packaging/build.py dmg --implementation rust --bin-dir ../target/release --arch "$SEIYA_PACKAGE_ARCH" --revision "$GITHUB_SHA" --output dist/rust
+          python tools/build.py --output "$RUNNER_TEMP/seiya-tools"
+          python packaging/build.py dmg --implementation rust --bin-dir ../target/release --arch "$SEIYA_PACKAGE_ARCH" --revision "$GITHUB_SHA" --tools-dir "$RUNNER_TEMP/seiya-tools" --output dist/rust
           pkgutil --payload-files dist/rust/Seiya-*.pkg
           pkgutil --expand-full dist/rust/Seiya-*.pkg "$RUNNER_TEMP/seiya-rust-expanded"
           python packaging/inspect_rust.py "$RUNNER_TEMP/seiya-rust-expanded/Payload" --platform macos --arch "$SEIYA_PACKAGE_ARCH"
@@ -169,6 +183,8 @@ jobs:
           if-no-files-found: error
 
   windows:
+    if: github.event_name == 'workflow_dispatch' && inputs.packages
+    needs: [contracts, portable-png]
     runs-on: windows-2025
     defaults:
       run:
@@ -247,7 +263,7 @@ jobs:
 
   downloads:
     needs: [contracts, build, windows]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.packages && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write

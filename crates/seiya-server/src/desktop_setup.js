@@ -287,6 +287,13 @@
       if (el('setupResidency').hidden) el('setupResidencyResult').textContent = '';
       el('setupInventory').hidden = v.inventory_supported !== true;
       el('ollamaManager').hidden = v.model_manager_supported !== true;
+      if (v.model_manager_supported && typeof location !== 'undefined' && location.hash === '#managerDownloads'
+          && location.pathname.endsWith('/settings') && typeof seiyaSetupNavigation !== 'undefined') {
+        history.replaceState(null,'',location.pathname+location.search);
+        seiyaSetupNavigation.show('models');
+        el('managerDownloads').open=true;
+        el('managerModelName').focus();
+      }
       el('setupPlatform').textContent = 'Equipo: ' + v.platform + ' / ' + (v.architecture || 'arquitectura no informada') + (v.inventory_supported ? ' · catálogo HTTP local' : v.runtime_available ? ' · adaptador disponible' : ' · sin adaptador de ejecución');
       el('setupEnter').hidden = v.phase !== 'running';
       el('runtimeStatus').textContent = 'Seiya: ' + v.phase;

@@ -23,9 +23,10 @@ pub(super) async fn turn(
     context: &str,
     allow_write: bool,
     target: Option<&str>,
+    (endpoint, socket): (String, Option<PathBuf>),
 ) -> Result<Value, &'static str> {
     let binary = bundled_binary().ok_or("opencode_not_installed")?;
-    let input = json!({"directory":directory,"model":model,"prompt":prompt,"context":context,"allow_write":allow_write,"write_target":target});
+    let input = json!({"endpoint":endpoint,"socket":socket,"directory":directory,"model":model,"prompt":prompt,"context":context,"allow_write":allow_write,"write_target":target});
     let mut child = Command::new(binary)
         .current_dir("/")
         .env_clear()

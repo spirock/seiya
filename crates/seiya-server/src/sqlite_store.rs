@@ -3,7 +3,7 @@
 //! L1 wires workspaces here; later tasks add chats and drafts. The
 //! legacy JSON stores stay untouched and are never read for new data.
 use crate::local_models::storage;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -25,6 +25,15 @@ fn migrate(connection: &Connection) -> Result<(), String> {
             "CREATE TABLE IF NOT EXISTS meta (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS chat_history (
+                 port INTEGER NOT NULL, surface TEXT NOT NULL,
+                 revision INTEGER NOT NULL, snapshot TEXT NOT NULL,
+                 PRIMARY KEY(port, surface)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS turn_receipt (
+                 port INTEGER NOT NULL, chat TEXT NOT NULL, request TEXT NOT NULL,
+                 state TEXT NOT NULL, PRIMARY KEY(port,chat,request)
              ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS workspace (
                  port INTEGER NOT NULL,
@@ -70,6 +79,75 @@ fn migrate(connection: &Connection) -> Result<(), String> {
 }
 
 impl Store {
+    #[cfg(test)]
+    pub(crate) fn memory() -> Self {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        Self(db)
+    }
+
+    pub(crate) fn history(
+        &self,
+        port: u16,
+        surface: &str,
+    ) -> rusqlite::Result<(i64, Option<String>)> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT revision,snapshot FROM chat_history WHERE port=?1 AND surface=?2",
+                (port, surface),
+                |r| Ok((r.get(0)?, Some(r.get(1)?))),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn save_history(
+        &self,
+        port: u16,
+        surface: &str,
+        revision: i64,
+        snapshot: &str,
+    ) -> rusqlite::Result<bool> {
+        let rows = if revision == 0 {
+            self.0.execute(
+                "INSERT INTO chat_history VALUES (?1,?2,1,?3) ON CONFLICT DO NOTHING",
+                (port, surface, snapshot),
+            )?
+        } else {
+            self.0.execute("UPDATE chat_history SET revision=revision+1,snapshot=?4 WHERE port=?1 AND surface=?2 AND revision=?3",
+                (port,surface,revision,snapshot))?
+        };
+        Ok(rows == 1)
+    }
+
+    pub(crate) fn receipt(
+        &self,
+        port: u16,
+        chat: &str,
+        request: &str,
+        state: Option<&str>,
+    ) -> rusqlite::Result<Option<String>> {
+        if let Some(state) = state {
+            let rows = if state == "received" {
+                self.0.execute(
+                    "INSERT INTO turn_receipt VALUES (?1,?2,?3,'received') ON CONFLICT DO NOTHING",
+                    (port, chat, request),
+                )?
+            } else {
+                self.0.execute("UPDATE turn_receipt SET state=?4 WHERE port=?1 AND chat=?2 AND request=?3 AND state='received'",(port,chat,request,state))?
+            };
+            return Ok((rows == 1).then(|| state.to_owned()));
+        }
+        self.0
+            .query_row(
+                "SELECT state FROM turn_receipt WHERE port=?1 AND chat=?2 AND request=?3",
+                (port, chat, request),
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
     /// Opens the new-generation store at the profile root (or a test root).
     pub(crate) fn open_at(root: &Path, port: u16) -> Result<Self, String> {
         Self::create(root.join("data/sqlite"), port)
@@ -80,8 +158,32 @@ impl Store {
             return Err("sqlite_port_not_allowed".into());
         }
         storage::ensure_directory(&root)?;
-        let connection =
-            open(&root.join("seiya.sqlite")).map_err(|error| format!("sqlite_open: {error}"))?;
+        let path = root.join("seiya.sqlite");
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|_| "sqlite_open")?;
+        let m = file.metadata().map_err(|_| "sqlite_metadata")?;
+        if !m.is_file()
+            || m.nlink() != 1
+            || m.uid() != root.metadata().map_err(|_| "sqlite_metadata")?.uid()
+        {
+            return Err("sqlite_private_required".into());
+        }
+        // Early builds created 0644 files inside the private directory.
+        // Restrict only this open descriptor, preserving all existing rows.
+        if m.mode() & 0o077 != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| "sqlite_private_required")?;
+        }
+        let connection = open(&path).map_err(|error| format!("sqlite_open: {error}"))?;
         migrate(&connection)?;
         Ok(Self(connection))
     }
@@ -97,9 +199,13 @@ impl Store {
         chat: Uuid,
         id: &str,
         path: &Path,
+        identity: (u64, u64),
     ) -> Result<(), String> {
         let metadata = std::fs::metadata(path).map_err(|_| "text_project_changed".to_owned())?;
         use std::os::unix::fs::MetadataExt;
+        if (metadata.dev(), metadata.ino()) != identity || path.to_str().is_none() {
+            return Err("text_project_changed".into());
+        }
         self.0
             .execute(
                 "INSERT INTO workspace (port, chat, id, path, device, inode, updated)
@@ -176,7 +282,6 @@ impl Store {
         .collect()
     }
 
-    #[cfg(test)]
     pub(crate) fn save_permission(
         &self,
         port: u16,
@@ -190,10 +295,9 @@ impl Store {
                 rusqlite::params![port as i64, workspace, effect],
             )
             .map_err(|error| format!("sqlite_write: {error}"))?;
-        storage::sync_directory(Path::new(self.path()).parent().ok_or("sqlite_parent")?)
+        Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn load_permission(
         &self,
         port: u16,
@@ -241,6 +345,41 @@ mod tests {
     }
 
     #[test]
+    fn history_reopens_without_replaying_or_overwriting_another_tab() {
+        let root = root();
+        let db = Store::open_at(&root, 8017).unwrap();
+        assert!(db.save_history(8017, "main", 0, "draft").unwrap());
+        let path = PathBuf::from(db.path());
+        assert!(db
+            .receipt(8017, "a", "b", Some("received"))
+            .unwrap()
+            .is_some());
+        drop(db);
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let db = Store::open_at(&root, 8017).unwrap();
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(!db.save_history(8017, "main", 0, "old").unwrap());
+        assert_eq!(db.history(8017, "main").unwrap(), (1, Some("draft".into())));
+        assert_eq!(db.history(8015, "main").unwrap(), (0, None));
+        assert_eq!(db.history(8017, "solo").unwrap(), (0, None));
+        assert!(db
+            .receipt(8017, "a", "b", Some("received"))
+            .unwrap()
+            .is_none());
+        assert!(db
+            .receipt(8017, "a", "b", Some("complete"))
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            db.receipt(8017, "a", "b", None).unwrap().as_deref(),
+            Some("complete")
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn writes_and_replaces_by_chat() {
         let home = root();
         let store = Store::open_at(&home, 8017)
@@ -251,7 +390,10 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         std::fs::write(directory.join("keep"), "b").unwrap();
         let id = Uuid::new_v4().to_string();
-        store.save_workspace(8017, chat, &id, &directory).unwrap();
+        let m = directory.metadata().unwrap();
+        store
+            .save_workspace(8017, chat, &id, &directory, (m.dev(), m.ino()))
+            .unwrap();
         let saved = store.load_workspace(8017, chat).unwrap().unwrap();
         assert_eq!(saved.id, id);
         assert_eq!(
@@ -263,6 +405,9 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
         std::fs::create_dir(&directory).unwrap();
         let second = directory.metadata().unwrap();
+        assert!(store
+            .save_workspace(8017, chat, &id, &directory, (first.dev(), first.ino()))
+            .is_err());
         assert!((first.ino(), first.dev()) != (second.ino(), second.dev()));
         assert!(std::fs::symlink_metadata(store.path()).unwrap().is_file());
         std::fs::remove_dir_all(home).unwrap();

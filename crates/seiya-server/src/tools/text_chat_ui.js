@@ -1,17 +1,20 @@
 const seiyaFileCards = new WeakMap();
 let seiyaWorkspacePicking = false;
 
-function seiyaWritePermissionKey(workspace) {
-  return `seiya.workspace.write.v2:${workspace.id}`;
+const seiyaAllowed = new WeakSet();
+async function seiyaPermission(chat,workspace,remember) {
+  const result=await seiyaTextRequest({operation:'workspace_check',chat:chat.id,project:workspace.id,remember});
+  if(result.allowed) seiyaAllowed.add(workspace);
+  else seiyaAllowed.delete(workspace);
+  return result.allowed;
 }
 
 function seiyaCanWriteWorkspace(workspace) {
-  try { return Boolean(workspace && localStorage.getItem(seiyaWritePermissionKey(workspace)) === 'allow'); }
-  catch { return false; }
+  return seiyaAllowed.has(workspace);
 }
 
-function seiyaAskToWrite(workspace, prompt) {
-  if (seiyaCanWriteWorkspace(workspace)) return Promise.resolve(true);
+async function seiyaAskToWrite(workspace, prompt) {
+  if (await seiyaPermission(activeChat(),workspace)) return true;
   return new Promise(resolve => {
     const card = document.createElement('section');
     card.className = 'seiya-file-card';
@@ -29,12 +32,12 @@ function seiyaAskToWrite(workspace, prompt) {
       const option = document.createElement('button');
       option.type = 'button';
       option.textContent = label;
-      option.onclick = () => {
+      option.onclick = async () => {
+        card.remove();
         if (decision === 'always') {
-          try { localStorage.setItem(seiyaWritePermissionKey(workspace), 'allow'); }
+          try { await seiyaPermission(activeChat(),workspace,true); }
           catch { $('status').textContent = 'No se pudo recordar el permiso. Se aplicará solo a este pedido.'; }
         }
-        card.remove();
         resolve(decision !== 'deny');
       };
       card.append(option);
@@ -92,7 +95,7 @@ async function seiyaSelectWorkspace(chat) {
 }
 
 function seiyaChatFile(message, previous) {
-  if (message?.role !== 'assistant') return null;
+  if (message?.role !== 'assistant' || message.stopped) return null;
   const file = message.fileProposal ?? (message.content === seiyaLiteralFileReply
     ? seiyaLiteralFile(previous?.content) : null);
   return typeof file?.path === 'string' && typeof file?.text === 'string' ? file : null;
@@ -105,6 +108,7 @@ function seiyaFileMatchesWorkspace(file, selection) {
 
 function seiyaRenderChatMessage(message, previous) {
   const bubble = render(message.role, message.content);
+  if (message.stopped) bubble.querySelector('.label').textContent='Seiya · respuesta detenida';
   if (message.role === 'assistant') seiyaAddCopyButton(bubble, () => message.content, 'top');
   const file = seiyaChatFile(message, previous);
   if (file) {
@@ -216,7 +220,7 @@ function seiyaFileCard(message, file, chat) {
     // Persist the pending result before the write so a reload cannot offer
     // another confirmation for an operation that may already have succeeded.
     message.fileState = {result:'uncertain', folder:project.path};
-    if (!saveChats()) {
+    if (!saveChats() || !await seiyaHistory.flush()) {
       delete message.fileState;
       status.textContent = 'No se pudo guardar el estado del chat. No se solicitó crear el archivo.';
       return;

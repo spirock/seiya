@@ -946,6 +946,8 @@ fn application_at_with_key(
     } else {
         inner
     };
+    #[cfg(target_os = "macos")]
+    let inner = inner.layer(axum::Extension(ollama_direct::engine::Engines::default()));
     let persistent_test = key.is_some();
     let (app, bootstrap, home) = if persistent_test {
         crate::pair_trial::access::desktop_shell_with_key(address, inner, key)
@@ -984,12 +986,16 @@ async fn admission(
     let Ok(permit) = s.bodies.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
+    let limit = if r.method() == axum::http::Method::PUT
+        && matches!(r.uri().path(), "/api/history/main" | "/api/history/solo")
+    {
+        8 * 1024 * 1024
+    } else {
+        128 * 1024
+    };
     let (parts, body) = r.into_parts();
-    let body = match tokio::time::timeout(
-        Duration::from_secs(5),
-        axum::body::to_bytes(body, 128 * 1024),
-    )
-    .await
+    let body = match tokio::time::timeout(Duration::from_secs(5), axum::body::to_bytes(body, limit))
+        .await
     {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
@@ -1214,6 +1220,7 @@ pub async fn launch_dev_workspace() -> Result<(), String> {
                 "http://{address}"
             ))),
         )
+        .layer(axum::Extension(ollama_direct::engine::Engines::default()))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admission,

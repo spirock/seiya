@@ -17,7 +17,7 @@ const definitions = {
   edit: ["Replace an exact, unique string in an existing file after reading it.", {path:"string",oldString:"string",newString:"string",replaceAll:"boolean"}, ["path","oldString","newString"]],
 } as const;
 type Name = keyof typeof definitions;
-type Request = {directory:string; model:string; prompt:string; context:string; allow_write?:boolean; write_target?:string};
+type Request = {endpoint:string; socket?:string; directory:string; model:string; prompt:string; context:string; allow_write?:boolean; write_target?:string};
 const names = Object.keys(definitions);
 const catalog = Object.entries(definitions).map(([name,[description,fields,required]]) => ({
   type:"function", function:{name,description,parameters:{
@@ -113,16 +113,17 @@ async function work(input: Request, execute: (name:Name,args:Record<string,unkno
   let text = "";
   let remaining = 20;
   for (let step=0; step<10; step++) {
-    const response = await fetch("http://127.0.0.1:11434/api/chat",{
+    const response = await fetch(`${input.endpoint}/chat/completions`,{
+      ...(input.socket ? {unix:input.socket} : {}),
       method:"POST",redirect:"error",signal:AbortSignal.timeout(90000),
       headers:{"Content-Type":"application/json"},
       body:JSON.stringify({model:input.model,messages,tools:catalog.filter(tool => input.allow_write === true
-        || !["write","edit"].includes(tool.function.name)),stream:false,think:false,options:{num_predict:4096}}),
+        || !["write","edit"].includes(tool.function.name)),stream:false,max_tokens:2048}),
     });
     if (!response.ok) throw Error("ollama_coding_failed");
     const reply = await response.json();
-    const message = reply.message;
-    if (reply.done !== true || message?.role !== "assistant") throw Error("ollama_coding_failed");
+    const choice = reply.choices?.[0], message = choice?.message;
+    if (message?.role !== "assistant" || !["tool_calls","stop"].includes(choice.finish_reason)) throw Error("coding_failed");
     text = typeof message.content === "string" ? message.content : "";
     const calls = message.tool_calls ?? [];
     if (!Array.isArray(calls) || calls.length > remaining) break;
@@ -130,7 +131,9 @@ async function work(input: Request, execute: (name:Name,args:Record<string,unkno
     remaining -= calls.length;
     messages.push(message);
     for (const call of calls) {
-      const {name,arguments:args} = call?.function ?? {};
+      const {name,arguments:raw} = call?.function ?? {};
+      if (typeof call?.id !== "string" || !call.id || typeof raw !== "string") throw Error("invalid_tool_call");
+      const args = JSON.parse(raw);
       let output;
       try {
         output = await execute(name,args);
@@ -138,7 +141,7 @@ async function work(input: Request, execute: (name:Name,args:Record<string,unkno
       } catch {
         output = "La herramienta rechazó la operación o no pudo confirmar el resultado. Revisa la ruta y los parámetros.";
       }
-      messages.push({role:"tool",tool_name:typeof name==="string"?name:"unknown",content:output});
+      messages.push({role:"tool",tool_call_id:call.id,content:output});
     }
   }
   return {text:"Se alcanzó el límite de acciones de este turno. Revisa las herramientas completadas antes de continuar.",tools};

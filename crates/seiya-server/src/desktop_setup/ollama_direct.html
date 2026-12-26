@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#181818">
-  <title>Solo chat con Ollama · Seiya</title>
+  <title>Solo chat · Seiya</title>
   <link rel="stylesheet" href="chat.css">
   <script src="chat.js" defer></script>
 </head>
@@ -12,7 +12,7 @@
 <main>
   <header>
     <a href="../">Configuración de Seiya</a>
-    <h1>Solo chat con Ollama</h1>
+    <h1>Solo chat</h1>
   </header>
   <section id="history" aria-label="Conversación"></section>
   <div class="composer-area">
@@ -26,7 +26,7 @@
           <div class="menu">
             <button id="refresh" type="button">Actualizar modelos</button>
             <button id="new" type="button" disabled>Nueva conversación</button>
-            <p>Solo texto. Esta conversación dura hasta que cierres o recargues la pestaña.</p>
+            <p>Solo texto. Seiya guarda esta conversación en SQLite local, sin cifrar. Nueva conversación reemplaza la actual.</p>
           </div>
         </details>
         <select id="models" name="model" aria-label="Modelo del chat" translate="no" disabled></select>

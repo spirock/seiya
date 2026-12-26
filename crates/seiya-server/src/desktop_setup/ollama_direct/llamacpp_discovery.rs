@@ -38,36 +38,44 @@ pub(super) fn installed_binary(resources: &Path) -> Option<PathBuf> {
     Some(binary)
 }
 
-pub(super) async fn inspect() -> &'static str {
+pub(super) async fn verified() -> Result<PathBuf, &'static str> {
     let Some(binary) = installed_binary(Path::new(RESOURCES)) else {
-        return "ollama_llama_server_missing";
+        return Err("ollama_llama_server_missing");
     };
-    let mut command = tokio::process::Command::new(binary);
+    let check=tokio::process::Command::new("/usr/bin/codesign")
+        .args(["--verify","--strict","-R=anchor apple generic and identifier \"ai.ollama.ollama\" and certificate leaf[subject.OU] = \"3MU9H2V9Y9\""])
+        .arg(&binary).kill_on_drop(true).stderr(Stdio::null()).status();
+    if !matches!(tokio::time::timeout(Duration::from_secs(5),check).await,Ok(Ok(status)) if status.success())
+    {
+        return Err("llama_signature_invalid");
+    }
+    let mut command = tokio::process::Command::new(&binary);
     command
+        .env_clear()
         .arg("--version")
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(3), command.output()).await
     else {
-        return "ollama_llama_server_version_unavailable";
+        return Err("ollama_llama_server_version_unavailable");
     };
-    if !output.status.success() || output.stdout.len() > VERSION_LIMIT {
-        return "ollama_llama_server_version_unavailable";
+    if !output.status.success() || output.stdout.len() + output.stderr.len() > VERSION_LIMIT {
+        return Err("ollama_llama_server_version_unavailable");
     }
-    let Ok(version) = std::str::from_utf8(&output.stdout) else {
-        return "ollama_llama_server_version_unavailable";
-    };
-    if !version
-        .lines()
-        .next()
-        .is_some_and(|line| line.starts_with("version: "))
-    {
-        return "ollama_llama_server_version_unavailable";
+    if ![output.stdout, output.stderr].iter().any(|out| {
+        String::from_utf8_lossy(out).lines().any(|line| {
+            matches!(
+                line,
+                "version: 1.1.0-dev (build 1, commit 59b716523)"
+                    | "version: 1.2.0-dev (build 1, commit 22089e2be)"
+            )
+        })
+    }) {
+        return Err("llama_version_unsupported");
     }
-    // The installed binary was identified, not validated for model loading.
-    "ollama_llama_server_found_unverified"
+    Ok(binary)
 }
 
 #[cfg(test)]
@@ -94,4 +102,10 @@ mod tests {
         assert!(installed_binary(&resources).is_none());
         fs::remove_dir_all(&root).unwrap();
     }
+}
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires installed signed Ollama bundle; no model loaded"]
+async fn installed_version_probe() {
+    verified().await.unwrap();
 }

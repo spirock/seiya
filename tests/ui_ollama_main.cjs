@@ -11,18 +11,23 @@ const filename = `${fs.realpathSync(directory)}/Gemma.txt`;
     const page = await browser.newPage();
     const posts = [];
     page.on('request', request => {
-      if (request.method() === 'POST') posts.push({path:new URL(request.url()).pathname, body:request.postDataJSON()});
+      if (request.method() === 'POST' && request.postDataJSON().operation!=='workspace_check') posts.push({path:new URL(request.url()).pathname, body:request.postDataJSON()});
     });
-    await page.addInitScript(() => {
-      if (localStorage.getItem('seiya.gemma-trial.chats.v1')) return;
+    await page.addInitScript(() => localStorage.setItem('seiya.gemma-trial.chats.v1','legacy-invalid'));
+    await page.goto(bootstrap);
+    await page.waitForFunction(()=>document.querySelector('#storageStatus')?.textContent.includes('guardado en SQLite'));
+    await page.evaluate(async () => {
+      const {revision}=await (await fetch('api/history/main')).json();
       const id = '659a9223-eabc-4d19-90bf-5afbf31f151d';
-      localStorage.setItem('seiya.gemma-trial.chats.v1', JSON.stringify({
+      const snapshot=JSON.stringify({
         version:1, activeId:id, chats:[{id,title:'Conversación anterior',draft:'Mi borrador',sources:{},messages:[
           {role:'user',content:'Crea `notas.md` con este resumen'},{role:'assistant',content:'Respuesta anterior'},
         ]}],
-      }));
+      });
+      const result=await fetch('api/history/main',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision,snapshot})});
+      if(!result.ok)throw Error('fixture history');
     });
-    await page.goto(bootstrap);
+    await page.reload();
     assert.equal(page.url(),pageUrl);
     const model = page.locator('#form').getByLabel('Cerebro del chat');
     const prompt = page.getByLabel('Mensaje');
@@ -119,6 +124,7 @@ const filename = `${fs.realpathSync(directory)}/Gemma.txt`;
     assert.equal(fs.readFileSync(`${directory}/database/init.sql`,'utf8'),'CREATE TABLE orders (id INTEGER PRIMARY KEY);\n');
     let codingRequest;
     await page.route('**/api/tools/text', route => {
+      if(route.request().postDataJSON().operation==='workspace_check')return route.continue();
       codingRequest = route.request().postDataJSON();
       assert.equal(codingRequest.operation,'workspace_coding');
       return route.fulfill({json:{text:'Guardé un archivo que no existe.',tools:['read','edit'],files:['database/init.sql']}});
@@ -142,6 +148,7 @@ const filename = `${fs.realpathSync(directory)}/Gemma.txt`;
     await page.unroute('**/api/tools/text');
     const written = [];
     await page.route('**/api/tools/text', route => {
+      if(route.request().postDataJSON().operation==='workspace_check')return route.continue();
       const {write} = route.request().postDataJSON();
       written.push(write.target);
       return route.fulfill({json:{text:'Archivo guardado.',tools:['write'],files:[write.target]}});
@@ -234,8 +241,10 @@ const filename = `${fs.realpathSync(directory)}/Gemma.txt`;
     assert.equal(await page.getByText('Hola',{exact:true}).count(),0);
     assert.equal(posts.filter(post=>post.path.endsWith('/api/ollama/chat')).length,4);
     assert.equal(posts.filter(post=>post.body.operation==='submit').length,1);
-    await page.evaluate(() => {
-      localStorage.removeItem('seiya.ollama.chat.model');
+    await page.evaluate(async () => {
+      delete activeChat().preferredModel;
+      saveChats();
+      await seiyaHistory.flush();
     });
     await page.addInitScript(() => { globalThis.seiyaDevelopmentWorkspace = true; });
     await page.route(pageUrl, async route => {

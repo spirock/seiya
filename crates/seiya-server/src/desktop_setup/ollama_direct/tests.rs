@@ -10,6 +10,46 @@ use tower::ServiceExt;
 
 const MODEL: &str = "gemma4:26b";
 
+#[test]
+fn fragmented_tool_is_only_decoded_at_finish() {
+    let mut d = Decoder {
+        file_tool: true,
+        ..Default::default()
+    };
+    let line = |delta: Value, finish: Value| {
+        format!(
+            "data: {}",
+            json!({"model":MODEL,"object":"chat.completion.chunk","choices":[{"delta":delta,"finish_reason":finish}]})
+        )
+    };
+    for (name, args) in [
+        ("create_", r#"{"filename":"a.txt","#),
+        ("text_file", r#""content":"hola"}"#),
+    ] {
+        let part = line(
+            json!({"tool_calls":[{"index":0,"function":{"name":name,"arguments":args}}]}),
+            Value::Null,
+        );
+        llama_frame(part.as_bytes(), MODEL, &mut d).unwrap();
+        assert!(d.proposal.is_none());
+    }
+    llama_frame(
+        line(json!({}), json!("tool_calls")).as_bytes(),
+        MODEL,
+        &mut d,
+    )
+    .unwrap();
+    assert_eq!(d.proposal.unwrap()["content"], "hola");
+    for reason in ["length", "tool_calls", "content_filter"] {
+        assert!(llama_frame(
+            line(json!({}), json!(reason)).as_bytes(),
+            MODEL,
+            &mut Decoder::default()
+        )
+        .is_err());
+    }
+}
+
 #[tokio::test]
 async fn experimental_llama_start_is_not_exposed_without_owned_lifecycle() {
     let (shutdown, _) = watch::channel(false);
@@ -141,6 +181,8 @@ async fn llama_openai_routes_use_one_v1_prefix_with_synthetic_stream() {
         &client,
         &endpoint,
         Turn {
+            engine: None,
+            receipt: None,
             model: MODEL.into(),
             messages: vec![Message {
                 role: "user".into(),
@@ -450,15 +492,56 @@ async fn playwright_manual_terminal() {
     browser_case("ui_terminal.cjs", "", 0).await;
 }
 
+#[tokio::test]
+#[ignore = "requires Node and Playwright; serves a synthetic OpenAI endpoint"]
+async fn playwright_engine_selection() {
+    browser_case("ui_engine.cjs", "", 0).await;
+}
+
+#[tokio::test]
+#[ignore = "explicit local GGUF, packaged development worker and Playwright; two real turns"]
+async fn real_gguf_desktop_chat_and_write() {
+    assert!(crate::tools::opencode_web::bundled_binary().is_some());
+    browser_case("ui_real_gguf.cjs", "", 0).await;
+}
+
 async fn browser_case(script: &str, path: &str, turns: usize) {
     use std::process::Stdio;
     use tokio::{io::AsyncWriteExt, process::Command};
     let upstream = fixture().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let directory = matches!(script, "ui_terminal.cjs" | "ui_ollama_main.cjs")
+    let real = script == "ui_real_gguf.cjs";
+    let directory = (real || matches!(script, "ui_terminal.cjs" | "ui_ollama_main.cjs"))
         .then(crate::job_store::tests::directory);
-    let (app, state, bootstrap, home) =
-        mounted(listener.local_addr().unwrap(), &upstream, directory.clone());
+    let address = listener.local_addr().unwrap();
+    let (app, state, bootstrap, home) = if real || script == "ui_engine.cjs" {
+        let state = Setup::new(Arc::new(Unsupported), watch::channel(false).0);
+        let mut engines = engine::Engines::default();
+        let mut inner = workspace_router().with_state(state.clone());
+        if real {
+            engines.1 = Some(
+                std::env::var_os("SEIYA_TEST_GGUF")
+                    .expect("explicit test model")
+                    .into(),
+            );
+            inner = inner.merge(crate::tools::text_web::terminal_fixture(
+                format!("http://{address}"),
+                directory.clone().unwrap(),
+                state.shutdown.subscribe(),
+            ));
+        }
+        let inner = inner
+            .layer(Extension(engines))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::desktop_setup::admission,
+            ));
+        let (app, bootstrap, home) = crate::pair_trial::access::desktop_shell(address, inner);
+        state.home.set(home.clone()).unwrap();
+        (app, state, bootstrap, home)
+    } else {
+        mounted(address, &upstream, directory.clone())
+    };
     if path.is_empty() {
         *state.direct_images.lock().await = Some(synthetic_images(upstream.release.clone()));
     }
@@ -479,7 +562,11 @@ async fn browser_case(script: &str, path: &str, turns: usize) {
         .write_all(input.to_string().as_bytes())
         .await
         .unwrap();
-    let status = tokio::time::timeout(Duration::from_secs(45), node.wait()).await;
+    let status = tokio::time::timeout(
+        Duration::from_secs(if real { 640 } else { 45 }),
+        node.wait(),
+    )
+    .await;
     server.abort();
     if let Some(directory) = directory {
         std::fs::remove_dir_all(directory).unwrap();

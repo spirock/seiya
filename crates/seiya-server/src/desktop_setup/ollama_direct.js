@@ -1,6 +1,11 @@
 'use strict';
 const $ = id => document.getElementById(id);
 let messages = [], busy = false, blocked = false, nativeRunning = false, uncertain = false;
+let soloId=crypto.randomUUID(), soloReceipt=null, storageFailed=false;
+function saveSolo() {
+  if (storageFailed) return;
+  seiyaHistory.save({version:1,chats:[{id:soloId,messages,draft:$('prompt').value,receipt:soloReceipt}]});
+}
 let preferredModel = new URLSearchParams(location.search).get('model');
 const errors = {
   ollama_unavailable: 'No se encontró Ollama local. Ábrelo y actualiza la lista.',
@@ -18,7 +23,7 @@ function display() {
   $('activate').hidden = !nativeRunning || uncertain;
   $('activate').disabled = busy;
   $('models').disabled = busy || !$('models').options.length;
- $('send').disabled = busy || blocked || uncertain || nativeRunning || !$('models').value || !$('prompt').value.trim();
+  $('send').disabled = storageFailed || busy || blocked || uncertain || nativeRunning || !$('models').value || !$('prompt').value.trim();
   $('new').disabled = busy || !messages.length;
 }
 function status(text) { $('status').textContent = text; }
@@ -41,6 +46,18 @@ function showError(error, fallback) {
 async function refresh() {
   const response = await fetch('../api/ollama/models', {cache:'no-store', credentials:'same-origin', redirect:'error'});
   const data = await response.json().catch(() => null);
+  if (data?.select_engine) {
+    $('refresh').textContent='Cambiar motor';
+    actions.open=false;
+    blocked=!seiyaEngine;
+    status('Elige el motor desde +.');
+    return seiyaChooseEngine('../','',()=>busy,result=>{
+      $('models').replaceChildren(...result.models.map(m=>new Option(m,m)));
+      blocked=false;
+      status('Motor seleccionado.');
+      display();
+    });
+  }
   if (!response.ok || !Array.isArray(data?.models)) throw new Error('ollama_unavailable');
  const previous = preferredModel || $('models').value;
   $('models').replaceChildren();
@@ -71,7 +88,7 @@ $('activate').onclick = () => run(async () => {
   await refresh();
 });
 $('models').onchange = () => { preferredModel = $('models').value; display(); };
-$('prompt').oninput = display;
+$('prompt').oninput = () => {saveSolo();display();};
 $('prompt').addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
@@ -87,6 +104,10 @@ actions.addEventListener('keydown', event => {
 });
 $('new').onclick = () => {
   messages = [];
+  soloReceipt=null;
+  soloId=crypto.randomUUID();
+  $('prompt').value='';
+  saveSolo();
   $('history').replaceChildren();
   status('Nueva conversación.');
   display();
@@ -112,14 +133,22 @@ $('chat').onsubmit = event => {
     const user = line('Tú',content);
     const reply = line('Seiya','');
     let text = '';
+    let stopped=false;
     status(`Comprobando ${$('models').value}…`);
     try {
-      const response = await post('chat',{model:$('models').value,messages:pending});
-      await readReply(response, part => {
+      soloReceipt={chat:soloId,request:crypto.randomUUID()};
+      saveSolo();
+      if (!await seiyaHistory.flush()) throw Error('history_unavailable');
+      const response = await post('chat',{model:$('models').value,engine:seiyaEngine,messages:pending,receipt:soloReceipt});
+      stopped=await readChatReply(response,'../',soloReceipt,part => {
         text += part;
         reply.paragraph.textContent = text;
         status('Generando…');
       }, status);
+      if(stopped){
+        reply.title.textContent='Seiya · respuesta detenida';
+        if(!text.trim()) reply.paragraph.textContent=text='Respuesta detenida antes de recibir texto.';
+      }
       if (!text.trim()) throw new Error('ollama_empty_reply');
     } catch (error) {
       if (text) reply.title.textContent = 'Seiya · respuesta parcial, no guardada';
@@ -128,9 +157,26 @@ $('chat').onsubmit = event => {
     }
     messages = [...pending,{role:'assistant',content:text}];
     if ($('prompt').value === content) $('prompt').value = '';
-    status('Respuesta completa.');
+    saveSolo();
+    if (!await seiyaHistory.flush()) return;
+    status(stopped?'Respuesta detenida.':'Respuesta completa.');
   }, 'Se interrumpió la respuesta. El mensaje sigue en el editor; no se reenvió.');
 };
 blocked = true;
 display();
-run(refresh);
+$('prompt').disabled=true;
+run(async()=>{
+  if (!await seiyaHistory.load('solo',(note,error)=>{
+    if(error){storageFailed=true;status(note);display();}
+  })) return;
+  const saved=JSON.parse(seiyaHistory.initial)?.chats[0];
+  if(saved){
+    soloId=saved.id;
+    soloReceipt=saved.receipt;
+    messages=saved.messages;
+    $('prompt').value=saved.draft;
+    for (const message of messages) line(message.role==='user'?'Tú':'Seiya',message.content);
+  }
+  $('prompt').disabled=false;
+  await refresh();
+},'Error al abrir el historial local.');

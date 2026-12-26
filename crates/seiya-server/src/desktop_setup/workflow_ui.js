@@ -181,7 +181,7 @@ async function seiyaWorkflowTurn(model, workflow, details) {
   const response = await fetch('api/ollama/chat', {
     method:'POST', credentials:'same-origin', redirect:'error',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({model, workflow, messages:[{role:'user',content:JSON.stringify(details)}]}),
+    body:JSON.stringify({model, engine:seiyaEngine, workflow, messages:[{role:'user',content:JSON.stringify(details)}]}),
   });
   if (!response.ok) throw Error((await response.json().catch(() => null))?.error ?? 'workflow_unavailable');
   let text = '';
@@ -195,10 +195,10 @@ async function seiyaRunWorkflow(chat, approvedFile) {
   if (!run || busy || seiyaRunningPlan || ['done','question'].includes(run.state)) return;
   const control = {chat, pause:false};
   seiyaRunningPlan = control;
-  function persist(status) {
+  async function persist(status) {
     run.state = 'running';
     run.status = status;
-    if (!saveChats()) throw Error('workflow_storage');
+    if (!saveChats() || !await seiyaHistory.flush()) throw Error('workflow_storage');
     seiyaComposerState();
   }
   function checkWorkspace() {
@@ -208,12 +208,12 @@ async function seiyaRunWorkflow(chat, approvedFile) {
   try {
     checkWorkspace();
     if (!run.tasks.length) {
-      persist('El orquestador está preparando el plan…');
+      await persist('El orquestador está preparando el plan…');
       const {tasks} = JSON.parse(await seiyaWorkflowTurn(run.orchestrator,'plan',{objetivo:run.goal}));
       if (!Array.isArray(tasks) || !tasks.length || tasks.length > 8
         || tasks.some(title => typeof title !== 'string' || !title.trim() || title.length > 240)) throw Error('workflow_invalid');
       run.tasks = tasks.map(title => ({title}));
-      persist('Plan preparado.');
+      await persist('Plan preparado.');
     }
     for (const [index, task] of run.tasks.entries()) {
       if (task.done) continue;
@@ -227,18 +227,18 @@ async function seiyaRunWorkflow(chat, approvedFile) {
         decisiones:task.decisions ?? [],
       };
       if (!task.result) {
-        persist(`Tarea ${index+1}/${run.tasks.length} · ${task.model} está trabajando…`);
+        await persist(`Tarea ${index+1}/${run.tasks.length} · ${task.model} está trabajando…`);
         task.result = await seiyaWorkflowTurn(task.model,'work',{...context,archivo_autorizado:approvedFile});
         approvedFile = undefined;
-        persist(`Tarea ${index+1} preparada para revisión.`);
+        await persist(`Tarea ${index+1} preparada para revisión.`);
       }
       if (control.pause) break;
       checkWorkspace();
-      persist(`El orquestador está revisando la tarea ${index+1}…`);
+      await persist(`El orquestador está revisando la tarea ${index+1}…`);
       const review = JSON.parse(await seiyaWorkflowTurn(run.orchestrator,'review',{...context,resultado:task.result}));
       if (review?.decision === 'complete') {
         task.done = true;
-        persist(`Tarea ${index+1} completada.`);
+        await persist(`Tarea ${index+1} completada.`);
         continue;
       }
       if (!['ask','read'].includes(review?.decision) || typeof review.question !== 'string'
