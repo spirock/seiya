@@ -180,6 +180,7 @@ struct SavedJob {
     error: Option<String>,
     metadata: Value,
 }
+#[cfg(any(target_os = "macos", test))]
 fn archived_by_conversation(snapshot: Value) -> Result<BTreeMap<String, Vec<Value>>, String> {
     let saved: Saved = serde_json::from_value(snapshot).map_err(|_| "image_archive_invalid")?;
     if saved.version != 1 || saved.jobs.len() > 8 || saved.conversations.len() > 16 {
@@ -280,6 +281,7 @@ impl ImageJobs {
         Self::attach_store_with_review(&mut jobs, root, |_| Ok(false))?;
         Ok(jobs)
     }
+    #[cfg(target_os = "macos")]
     pub(crate) fn persistent_with_review(
         executor: Arc<dyn Executor>,
         admission: Arc<dyn Admission>,
@@ -1165,14 +1167,18 @@ pub(crate) mod tests {
     }
     #[tokio::test]
     async fn archived_coordination_does_not_clear_a_persisted_image_quarantine() {
+        #[cfg(unix)]
         use std::os::unix::fs::DirBuilderExt;
         let root = crate::job_store::tests::directory();
         let history = root.join("images");
         let coordination = root.join("coordination");
+        #[cfg(unix)]
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&history)
             .unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir(&history).unwrap();
         std::fs::create_dir(&coordination).unwrap();
         let archive = coordination.join("synthetic-archive");
         std::fs::create_dir(&archive).unwrap();
