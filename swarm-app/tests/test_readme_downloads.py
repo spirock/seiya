@@ -66,7 +66,11 @@ class ReadmeDownloadsTests(unittest.TestCase):
     def test_ci_only_writes_readme_after_success_on_current_main(self):
         workflow = (ROOT / '.github/workflows/seiya-packages.yml').read_text()
         self.assertIn('needs: [contracts, build, windows]', workflow)
-        self.assertIn("github.event_name != 'pull_request'", workflow)
+        gate = "if: github.event_name == 'workflow_dispatch' && inputs.packages"
+        for job in ('build', 'windows'):
+            self.assertIn(f"  {job}:\n    {gate}\n", workflow)
+        self.assertIn(f"{gate} && github.ref == 'refs/heads/main'", workflow)
+        self.assertIn("type: boolean\n        default: false", workflow)
         self.assertIn('"$(git rev-parse HEAD)" != "$GITHUB_SHA"', workflow)
         self.assertIn('git add -- README.md', workflow)
         self.assertNotIn('git push --force', workflow)

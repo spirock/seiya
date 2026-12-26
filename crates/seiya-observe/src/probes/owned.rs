@@ -155,6 +155,31 @@ impl OwnedChild {
     pub fn status(&self) -> Option<ExitStatus> {
         self.status
     }
+    // macOS may stop exposing BSD metadata before waitpid can reap the same
+    // child. Only the original Child handle can resolve this race. Do not send
+    // signals or treat a missing PID as a confirmed exit.
+    fn refresh_for_close(&mut self) -> Result<Vec<u32>, ProbeError> {
+        match self.refresh() {
+            Err(ProbeError::RootExited) => self.observe_exit_after_missing_root(),
+            result => result,
+        }
+    }
+    fn observe_exit_after_missing_root(&mut self) -> Result<Vec<u32>, ProbeError> {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while self.status.is_none() {
+            self.status = self.child.try_wait().map_err(|_| ProbeError::Failed)?;
+            if self.status.is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(ProbeError::RootExited);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Continue checking the recorded tree and entire group; an exited
+        // root alone is not proof of cleanup.
+        self.refresh()
+    }
     pub fn refresh(&mut self) -> Result<Vec<u32>, ProbeError> {
         if self.status.is_none() {
             self.status = self.child.try_wait().map_err(|_| ProbeError::Failed)?;
@@ -272,7 +297,7 @@ impl OwnedChild {
             for pid in pids {
                 self.signal_known(pid, libc::SIGSTOP)?;
             }
-            match self.refresh() {
+            match self.refresh_for_close() {
                 Ok(_) if before == self.known.len() => {
                     frozen = true;
                     break;
@@ -284,7 +309,7 @@ impl OwnedChild {
         if !frozen {
             return Err(ProbeError::OwnershipChanged);
         }
-        let mut pids = self.refresh()?;
+        let mut pids = self.refresh_for_close()?;
         pids.sort_by_key(|p| *p == self.pid());
         // All recorded parents are paused; no group-wide signal, no discovery
         // by process name, no fresh authority from membership alone.
@@ -293,7 +318,7 @@ impl OwnedChild {
         }
         let until = Instant::now() + Duration::from_secs(6);
         loop {
-            self.refresh()?;
+            self.refresh_for_close()?;
             if self.status.is_some() && group_members(self.pid())?.is_empty() {
                 self.closed = true;
                 return Ok(Cleanup {
@@ -308,6 +333,34 @@ impl OwnedChild {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn missing_metadata_during_close_can_be_resolved_by_owned_wait_and_empty_group() {
+        let mut child = OwnedChild::spawn(Command::new("/bin/sleep").arg("30")).unwrap();
+        let pid = child.pid();
+        child.signal_known(pid, libc::SIGKILL).unwrap();
+        assert!(child.observe_exit_after_missing_root().unwrap().is_empty());
+        assert_eq!(child.status().unwrap().signal(), Some(libc::SIGKILL));
+        let clean = child.close().unwrap();
+        assert!(clean.tree_stopped && clean.group_empty);
+    }
+
+    #[test]
+    fn missing_metadata_never_confirms_an_original_child_that_is_still_running() {
+        let mut child = OwnedChild::spawn(Command::new("/bin/sleep").arg("30")).unwrap();
+        assert_eq!(
+            child.observe_exit_after_missing_root(),
+            Err(ProbeError::RootExited)
+        );
+        assert!(child.status().is_none());
+        assert!(child.close().unwrap().group_empty);
     }
 }
 

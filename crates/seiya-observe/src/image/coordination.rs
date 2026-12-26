@@ -10,10 +10,15 @@ use std::{
     },
     path::{Path, PathBuf},
 };
+#[cfg(target_os = "macos")]
+mod image_recovery;
+#[cfg(target_os = "macos")]
+pub use image_recovery::ImageRecovery;
 
 pub const LEGACY_BASE: &str = "/private/var/folders/tc/6nkb5t5d5116q143rzc2dy400000gn/T/opencode";
 const LOCK: &str = "seiya-mlx-baseline.lock";
 pub const NATIVE_INFLIGHT: &str = "native-model.inflight";
+pub const IMAGE_RECOVERY_CHECKPOINT: &str = "image-recovery-checkpoint.json";
 const MARKERS: [&str; 2] = [
     "image-cleanup-uncertain.json",
     "pair-cleanup-uncertain.json",
@@ -45,6 +50,9 @@ fn marker_present(path: &Path) -> Result<bool, String> {
     }
 }
 fn private_marker(path: &Path) -> Result<Vec<u8>, String> {
+    private_record(path, 4096)
+}
+fn private_record(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -55,7 +63,7 @@ fn private_marker(path: &Path) -> Result<Vec<u8>, String> {
     if !m.is_file()
         || m.nlink() != 1
         || m.permissions().mode() & 0o077 != 0
-        || m.len() > 4096
+        || m.len() > limit
         || m.dev() != current.dev()
         || m.ino() != current.ino()
     {
@@ -63,10 +71,10 @@ fn private_marker(path: &Path) -> Result<Vec<u8>, String> {
     }
     let mut bytes = Vec::new();
     (&mut file)
-        .take(4097)
+        .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "review_marker_read")?;
-    if bytes.len() > 4096 {
+    if bytes.len() as u64 > limit {
         return Err("review_marker_limit".into());
     }
     Ok(bytes)
@@ -513,7 +521,9 @@ impl Coordination {
                     .map_err(|_| "quarantine_observation_failed")?
                     .file_name();
                 let name = name.to_string_lossy();
-                if name == NATIVE_INFLIGHT && self.reviewed.is_none() {
+                if name == IMAGE_RECOVERY_CHECKPOINT
+                    || (name == NATIVE_INFLIGHT && self.reviewed.is_none())
+                {
                     return Err("native_model_pending_operator_review_required".into());
                 }
                 if (name == TEST_INFLIGHT || name == TEST_QUARANTINE)
@@ -555,15 +565,30 @@ impl ModelLease {
     /// Persist before spawning an owned model process. The caller must retain
     /// this model lease until native operation cleanup/intent confirmation.
     pub fn begin_native(&self, operation: &str) -> Result<NativeOperation, String> {
+        self.begin_native_bound(operation, None)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn begin_image_job(&self, job: uuid::Uuid) -> Result<NativeOperation, String> {
+        self.begin_native_bound("image", Some(job))
+    }
+
+    fn begin_native_bound(
+        &self,
+        operation: &str,
+        job: Option<uuid::Uuid>,
+    ) -> Result<NativeOperation, String> {
         if !matches!(operation, "ollama" | "image")
             || self.journal == REVIEWED_INFLIGHT && operation != "ollama"
         {
             return Err("native_operation_invalid".into());
         }
-        let bytes = serde_json::to_vec(
-            &serde_json::json!({"version":1,"operation":operation,"cleanup_confirmed":false}),
-        )
-        .map_err(|_| "native_intent_encode")?;
+        let mut record =
+            serde_json::json!({"version":1,"operation":operation,"cleanup_confirmed":false});
+        if let Some(job) = job {
+            record["job_id"] = serde_json::json!(job.to_string());
+        }
+        let bytes = serde_json::to_vec(&record).map_err(|_| "native_intent_encode")?;
         let mut records = vec![];
         for directory in &self.domains {
             private_directory(directory)?;

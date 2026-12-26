@@ -277,7 +277,7 @@ async fn run_with(
 }
 
 struct NativeUi;
-async fn script(source: &str) -> Result<String> {
+pub(crate) async fn script(source: &str) -> Result<String> {
     let output = tokio::process::Command::new("/usr/bin/osascript")
         .args(["-e", source])
         .kill_on_drop(true)
@@ -395,3 +395,8 @@ mod tests;
 
 mod web_adapter;
 pub(crate) use web_adapter::WebAdapter;
+
+/// Only called by the explicit offline maintenance command.
+pub fn start_fresh_image_history() -> std::result::Result<(), String> {
+    WebAdapter::new()?.start_fresh_image_history()
+}

@@ -71,7 +71,10 @@ impl Store {
         })
     }
     pub(crate) fn load(&self) -> Result<Option<Loaded>, String> {
-        let path = self.root.join("snapshot.bin");
+        Self::read_snapshot(&self.root)
+    }
+    pub(crate) fn read_snapshot(root: &Path) -> Result<Option<Loaded>, String> {
+        let path = root.join("snapshot.bin");
         let Some(meta) = regular(&path, (META + BLOBS + 16) as u64)? else {
             return Ok(None);
         };

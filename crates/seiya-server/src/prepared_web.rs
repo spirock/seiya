@@ -271,15 +271,20 @@ impl PreparedWeb {
         Ok(self)
     }
     fn conversation_tools(&self, multiagent: bool) -> Value {
-        let mut list = if multiagent {
-            tools().as_array().unwrap().clone()
-        } else {
-            vec![]
-        };
-        if self.chat_images_available() {
-            list.push(crate::chat_images::tool());
+        let mut catalog = crate::tools::catalog::ToolCatalog::new();
+        if multiagent {
+            for descriptor in tools().as_array().unwrap() {
+                catalog
+                    .add(descriptor.clone())
+                    .expect("static draft tool descriptor");
+            }
         }
-        json!(list)
+        if self.chat_images_available() {
+            catalog
+                .add(crate::chat_images::tool())
+                .expect("static image tool descriptor");
+        }
+        catalog.into_json()
     }
     fn chat_images_available(&self) -> bool {
         self.chat_images
@@ -591,6 +596,14 @@ impl PreparedWeb {
                 result["jobs"] = self.state(&body.job_session)?;
             }
             result["swarm"] = json!({"status_rendered_by_host":false,"elapsed_seconds":start.elapsed().as_secs_f64()});
+            if self.real_trial.load(std::sync::atomic::Ordering::Acquire) {
+                if let Some(timing) = result
+                    .as_object_mut()
+                    .and_then(|r| r.remove("ollama_timing"))
+                {
+                    result["swarm"]["ollama_timing"] = timing;
+                }
+            }
             return Ok(result);
         }
         if self.chat_images && calls.len() == 1 && calls[0]["function"]["name"] == "image_generate"
@@ -899,7 +912,7 @@ async fn control(State(state): State<Arc<PreparedWeb>>, request: Request) -> Res
 }
 
 async fn image_control(State(state): State<Arc<PreparedWeb>>, request: Request) -> Response {
-    use crate::image_jobs::{Command, Error, Reply};
+    use crate::image_jobs::Command;
     let Some(images) = state.images.as_ref() else {
         return crate::error(StatusCode::NOT_FOUND, "image jobs not configured");
     };
@@ -911,7 +924,14 @@ async fn image_control(State(state): State<Arc<PreparedWeb>>, request: Request) 
         Ok(v) => v,
         Err(_) => return crate::error(StatusCode::BAD_REQUEST, "invalid image command"),
     };
-    match images.control(command) {
+    image_response(images.control(command))
+}
+
+pub(crate) fn image_response(
+    result: Result<crate::image_jobs::Reply, crate::image_jobs::Error>,
+) -> Response {
+    use crate::image_jobs::{Error, Reply};
+    match result {
         Ok(Reply::Json(v)) => crate::json_response(StatusCode::OK, v),
         Ok(Reply::Png(artifact)) => {
             let mut r = Response::new(Body::from(artifact.png.clone()));
@@ -983,6 +1003,10 @@ async fn health(State(state): State<Arc<PreparedWeb>>) -> Response {
         body["web_reader"] = json!({"enabled":true,"tokenizer_verified":false,"searches":3,"pages":3,"provider":"html.duckduckgo.com","real_quality_validated":false});
     }
     body["images"]["configured"] = json!(state.images.is_some());
+    body["images"]["archive_available"] = json!(state
+        .images
+        .as_ref()
+        .is_some_and(|images| images.has_archive()));
     body["images"]["chat_enabled"] = json!(state.chat_images);
     body["jobs"]["volatile"] = json!(!state.jobs.durable());
     body["jobs"]["history_recovery"] = json!(true);
@@ -1080,7 +1104,7 @@ async fn page(State(state): State<Arc<PreparedWeb>>) -> Response {
         )
         .replace(
             "runtimeLabel(data)+",
-            "runtimeLabel(data)+(data.trial_reason?' · '+data.trial_reason:'')+",
+            "seiyaHealthLabel(data)+(data.trial_reason?' · '+data.trial_reason:'')+",
         );
     let html = html
         .replace("setInterval(refreshJobs,2000);", "")
@@ -1115,7 +1139,10 @@ async fn page(State(state): State<Arc<PreparedWeb>>) -> Response {
     };
     let html = html
         .replace("Preparando respuesta…", "Preparando respuesta (sin streaming)…")
-        .replace(" s · Un worker", " s · Respuesta local")
+        .replace(
+            " s · Un worker`",
+            " s · Respuesta local`+seiyaOllamaTiming(data.swarm?.ollama_timing)",
+        )
         .replace(
             "Esta conversación tiene un mensaje sin respuesta; puedes volver a enviarlo.",
             "Esta conversación tiene un mensaje sin respuesta; recupéralo como borrador antes de reenviar.",
@@ -1269,6 +1296,29 @@ async fn page(State(state): State<Arc<PreparedWeb>>) -> Response {
     } else {
         html
     };
+    let html = if cfg!(target_os = "macos")
+        && !state.diagnostics_only
+        && setup_home
+            .as_deref()
+            .is_some_and(|url| crate::settings_menu::desktop_port(url) == Ok(8015))
+    {
+        let label = serde_json::to_string(&state.foreground)
+            .unwrap()
+            .replace('<', "\\u003c");
+        html.replace(
+            "</style>",
+            &format!("{}\n</style>", include_str!("desktop_composer_ui.css")),
+        )
+        .replace(
+            "</html>",
+            &format!(
+                "<script>const seiyaComposerBrain={label};\n{}\n</script></html>",
+                include_str!("desktop_composer_ui.js")
+            ),
+        )
+    } else {
+        html
+    };
     (
         [
             (header::CACHE_CONTROL, "no-store"),
@@ -1353,8 +1403,71 @@ fn router(
 #[cfg(test)]
 mod settings_menu_tests {
     use super::*;
+    use crate::image_jobs::{self, ImageJobs};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    #[ignore = "requires Node and Playwright; browser uses only mocked routes"]
+    async fn playwright_chat_continuity() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        struct Never;
+        impl image_jobs::Executor for Never {
+            fn generate(
+                &self,
+                _: seiya_contracts::image_job::ImageRequest,
+                _: tokio::sync::watch::Receiver<bool>,
+                _: tokio::sync::watch::Sender<seiya_contracts::image_job::ImageStage>,
+            ) -> image_jobs::Work {
+                panic!("browser fixture must not generate")
+            }
+        }
+        impl RuntimeTransport for Never {
+            fn complete(&self, _: Value) -> RuntimeFuture<'_> {
+                panic!("continuity test must not dispatch a model")
+            }
+        }
+        let state = PreparedWeb::solo(
+            RuntimeConfig {
+                id: "continuity-fixture".into(),
+                model: FOREGROUND.into(),
+                backend: crate::runtime::Backend::Mlx,
+                base_url: "http://127.0.0.1:22001/v1".into(),
+                timeout_seconds: 10,
+                max_output_tokens: 256,
+            },
+            Arc::new(Never),
+            Arc::new(Denied),
+        )
+        .unwrap()
+        .with_images(ImageJobs::new(
+            Arc::new(Never),
+            Arc::new(image_jobs::Blocked),
+        ))
+        .unwrap();
+        if cfg!(target_os = "macos") {
+            state.desktop_setup_home(format!("http://127.0.0.1:8015/app/{}/", "b".repeat(32)));
+        }
+        let html = page(State(state))
+            .await
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/ui_continuity_chat.cjs");
+        let mut child = Command::new("node")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&html).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
 
     #[tokio::test]
     async fn settings_are_after_chat_scripts_and_keep_cookie_and_frame_boundaries() {

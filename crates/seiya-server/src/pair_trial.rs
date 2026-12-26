@@ -92,9 +92,21 @@ pub fn decode_native(raw: &[u8], model: &str) -> Result<Value, TransportError> {
     {
         return Err(TransportError::InvalidJson);
     }
-    Ok(
-        json!({"model":model,"choices":[{"index":0,"message":message,"finish_reason":if tool{"tool_calls"}else{"stop"}}],"usage":{"prompt_tokens":r["prompt_eval_count"],"completion_tokens":r["eval_count"],"total_tokens":r["prompt_eval_count"].as_u64().unwrap()+r["eval_count"].as_u64().unwrap()}}),
-    )
+    let mut result = json!({"model":model,"choices":[{"index":0,"message":message,"finish_reason":if tool{"tool_calls"}else{"stop"}}],"usage":{"prompt_tokens":r["prompt_eval_count"],"completion_tokens":r["eval_count"],"total_tokens":r["prompt_eval_count"].as_u64().unwrap()+r["eval_count"].as_u64().unwrap()}});
+    let mut timing = serde_json::Map::new();
+    for (field, label) in [
+        ("load_duration", "model_load_ms"),
+        ("prompt_eval_duration", "prompt_eval_ms"),
+        ("eval_duration", "generation_ms"),
+    ] {
+        if let Some(ns) = r[field].as_u64().filter(|&n| n <= 120_000_000_000) {
+            timing.insert(label.into(), json!(ns as f64 / 1e6));
+        }
+    }
+    if !timing.is_empty() {
+        result["ollama_timing"] = Value::Object(timing);
+    }
+    Ok(result)
 }
 impl RuntimeTransport for NativeChat {
     fn complete(&self, input: Value) -> RuntimeFuture<'_> {
@@ -154,6 +166,23 @@ mod tests {
     fn reply() -> Value {
         json!({"model":FOREGROUND,"done":true,"done_reason":"stop","message":{"role":"assistant","content":"SEIYA_OK"},"eval_count":4,"prompt_eval_count":24})
     }
+    #[test]
+    fn ollama_timing_is_optional_and_converted_from_nanoseconds() {
+        let mut r = reply();
+        assert!(decode_native(&serde_json::to_vec(&r).unwrap(), FOREGROUND)
+            .unwrap()
+            .get("ollama_timing")
+            .is_none());
+        r["load_duration"] = json!(1_250_000_000u64);
+        r["prompt_eval_duration"] = json!(-1);
+        r["eval_duration"] = json!(500_000);
+        let decoded = decode_native(&serde_json::to_vec(&r).unwrap(), FOREGROUND).unwrap();
+        assert_eq!(
+            decoded["ollama_timing"],
+            json!({"model_load_ms":1250.0,"generation_ms":0.5})
+        );
+    }
+
     #[test]
     fn native_and_openai_are_distinct_and_thinking_context_are_fixed() {
         let r = request(

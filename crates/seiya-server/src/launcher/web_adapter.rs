@@ -62,6 +62,23 @@ fn readiness_deadline(profile: &[u8]) -> std::result::Result<std::time::Duration
     }))
 }
 impl WebAdapter {
+    pub(crate) fn start_fresh_image_history(&self) -> std::result::Result<(), String> {
+        let _desktop_port = std::net::TcpListener::bind(("127.0.0.1", 8015))
+            .map_err(|_| "close_seiya_before_changing_image_history")?;
+        let (bytes, _) = self
+            .saved_host()?
+            .ok_or("image_history_requires_saved_profile")?;
+        let config =
+            desktop_config::check_bytes(&bytes).map_err(|_| "image_history_invalid_profile")?;
+        if !config.features.images {
+            return Err("image_history_requires_images".into());
+        }
+        let coordination = seiya_observe::image::coordination::Coordination::portable(
+            &self.home,
+            &config.coordination_dir,
+        )?;
+        crate::image_history_switch::start_fresh(&config.data_dir, &coordination)
+    }
     pub(crate) fn new() -> std::result::Result<Self, String> {
         let home = PathBuf::from(std::env::var_os("HOME").ok_or("launcher_home_required")?)
             .canonicalize()
@@ -77,6 +94,15 @@ impl WebAdapter {
         Ok(Baseline { manager, legacy })
     }
     fn profile(&self, draft: &Draft, baseline: &Baseline) -> std::result::Result<Vec<u8>, String> {
+        let bytes = self.profile_bytes(draft, baseline)?;
+        desktop_config::check_bytes(&bytes).map_err(|e| format!("{}:{}", e.field, e.code))?;
+        Ok(bytes)
+    }
+    fn profile_bytes(
+        &self,
+        draft: &Draft,
+        baseline: &Baseline,
+    ) -> std::result::Result<Vec<u8>, String> {
         // Preserve operational paths when migrating a customized legacy profile.
         // They are not inferred from a new model directory or silently reset.
         let previous = if let Some(bytes) = &baseline.manager {
@@ -121,16 +147,83 @@ impl WebAdapter {
             "chat_images":!draft.roles.image.is_empty(),
             "features":{"images":!draft.roles.image.is_empty(),"multiagent":!draft.roles.workers.is_empty()}}))
             .map_err(|_| "profile_encode")?;
-        desktop_config::check_bytes(&bytes).map_err(|e| format!("{}:{}", e.field, e.code))?;
+        Ok(bytes)
+    }
+    fn effective_saved_profile(
+        &self,
+        managed: &Managed,
+        baseline: &Baseline,
+        bundled: Option<&Path>,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let mut bytes = self.profile_bytes(&managed.draft, baseline)?;
+        let original: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| "saved_host_profile_invalid")?;
+        if original != managed.profile {
+            return Err("saved_host_profile_changed".into());
+        }
+        // A distribution rename is not a profile edit. Accept only the
+        // known installed legacy path and a verified sibling of this app.
+        const OLD: &str = "/Applications/Seiya Rust.app/Contents/Resources/sdcpp/build/bin/sd-cli";
+        const NEW: &str =
+            "/Applications/Seiya Desktop.app/Contents/Resources/sdcpp/build/bin/sd-cli";
+        if managed.draft.image_binary == OLD && bundled == Some(Path::new(NEW)) {
+            let mut effective = managed.draft.clone();
+            effective.image_binary = NEW.into();
+            bytes = self.profile_bytes(&effective, baseline)?;
+        }
         Ok(bytes)
     }
 }
 impl Adapter for WebAdapter {
+    fn image_history_switch_supported(&self) -> bool {
+        true
+    }
+    fn request_image_history_switch(&self) -> std::result::Result<(), String> {
+        let (bytes, _) = self
+            .saved_host()?
+            .ok_or("image_history_requires_saved_profile")?;
+        let config =
+            desktop_config::check_bytes(&bytes).map_err(|_| "image_history_invalid_profile")?;
+        if !config.features.images {
+            return Err("image_history_requires_images".into());
+        }
+        crate::image_history_switch::request(&config.data_dir)
+    }
+    fn apply_image_history_switch(&self) {
+        // A failed review or busy lease leaves the old history selected;
+        // normal startup still checks the same coordination guards.
+        if let Ok(Some((bytes, _))) = self.saved_host() {
+            if let Ok(config) = desktop_config::check_bytes(&bytes) {
+                if let Ok(coord) = seiya_observe::image::coordination::Coordination::portable(
+                    &self.home,
+                    &config.coordination_dir,
+                ) {
+                    if let Err(code) =
+                        crate::image_history_switch::apply_request(&config.data_dir, &coord)
+                    {
+                        eprintln!("Seiya: image history switch not confirmed: {code}");
+                    }
+                }
+            }
+        }
+    }
     fn effects(&self) -> String {
         "Guardar modifica solo el perfil privado, sin generar ni descargar modelos. Al seleccionar el rol imagen, la revisión activa imágenes desde el chat nativo: una petición explícita puede registrar image_generate. Ollama y el generador se ejecutan secuencialmente como procesos propios; no se adopta11434 ni se relaja el presupuesto3584bytes. Cierre incierto bloquea nuevos modelos; no se mide RAM/VRAM liberada.".into()
     }
     fn available(&self) -> bool {
         true
+    }
+    fn review_image_shutdown(&self) -> std::result::Result<&'static str, String> {
+        use seiya_observe::image::coordination::{Coordination, ImageRecovery};
+        let (bytes, _) = self.saved_host()?.ok_or("image_review_no_profile")?;
+        let config =
+            desktop_config::check_bytes(&bytes).map_err(|_| "image_review_invalid_profile")?;
+        let coord = Coordination::portable(&self.home, &config.coordination_dir)?;
+        Ok(match coord.review_image_shutdown(&config.data_dir)? {
+            ImageRecovery::NoIncident => "no_incident",
+            ImageRecovery::RestartMac => "restart_mac",
+            ImageRecovery::Archived => "archived",
+        })
     }
     fn saved_host(&self) -> std::result::Result<Option<(Vec<u8>, bool)>, String> {
         let base = root(&self.home);
@@ -147,12 +240,11 @@ impl Adapter for WebAdapter {
             return Err("saved_host_review_required".into());
         }
         let baseline = self.baseline()?;
-        let expected = self.profile(&managed.draft, &baseline)?;
-        let value: serde_json::Value =
-            serde_json::from_slice(&expected).map_err(|_| "saved_host_profile_invalid")?;
-        if value != managed.profile {
-            return Err("saved_host_profile_changed".into());
-        }
+        let bundled = std::env::current_exe().ok().and_then(|exe| {
+            bundled_image_runtime(&exe, seiya_observe::image::assets::IMAGE_RUNTIME_SHA256)
+        });
+        let expected = self.effective_saved_profile(&managed, &baseline, bundled.as_deref())?;
+        desktop_config::check_bytes(&expected).map_err(|e| format!("{}:{}", e.field, e.code))?;
         let solo = managed.draft.roles.workers.is_empty() && managed.draft.roles.image.is_empty();
         Ok(Some((expected, solo)))
     }
@@ -438,6 +530,54 @@ mod tests {
         assert!(bundled_image_runtime(&root.join("other"), &digest).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn renamed_bundle_rebinds_only_the_approved_legacy_runtime_without_writing_profile() {
+        let fixture = crate::launcher::tests::Fixture::new();
+        fixture.profile();
+        let adapter = WebAdapter {
+            home: fixture.home.clone(),
+        };
+        let mut draft = adapter.snapshot().unwrap().draft;
+        draft.roles.image = "qwen-image-2.1-turbo-q4".into();
+        draft.image_binary =
+            "/Applications/Seiya Rust.app/Contents/Resources/sdcpp/build/bin/sd-cli".into();
+        draft.image_assets = fixture.home.join("models").to_string_lossy().into_owned();
+        let baseline = adapter.baseline().unwrap();
+        let original = adapter.profile_bytes(&draft, &baseline).unwrap();
+        let mut saved = Managed {
+            version: 1,
+            draft,
+            profile: serde_json::from_slice(&original).unwrap(),
+        };
+        let new =
+            Path::new("/Applications/Seiya Desktop.app/Contents/Resources/sdcpp/build/bin/sd-cli");
+        let mut expected = saved.profile.clone();
+        expected["images"]["binary"] = json!(new);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &adapter
+                    .effective_saved_profile(&saved, &baseline, Some(new))
+                    .unwrap()
+            )
+            .unwrap(),
+            expected
+        );
+        assert_eq!(
+            adapter
+                .effective_saved_profile(&saved, &baseline, Some(Path::new("/unrelated/sd-cli")))
+                .unwrap(),
+            original
+        );
+        assert!(!adapter.manager().exists());
+        saved.profile["images"]["assets_dir"] = json!("/mismatch");
+        assert_eq!(
+            adapter
+                .effective_saved_profile(&saved, &baseline, Some(new))
+                .unwrap_err(),
+            "saved_host_profile_changed"
+        );
+    }
+
     #[test]
     fn saved_host_requires_confirmed_matching_private_manager() {
         let fixture = crate::launcher::tests::Fixture::new();

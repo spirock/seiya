@@ -5,7 +5,7 @@ use super::{
     assets::{Asset, Selection, CHUNK},
     native, runner,
 };
-use crate::probes::OwnedChild;
+use crate::probes::{OwnedChild, ProbeError};
 use seiya_contracts::image_job::{ImageRequest, ImageStage, MAX_PNG_BYTES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct RuntimeFiles {
@@ -33,6 +34,7 @@ pub struct Environment {
     work_parent: PathBuf,
     coordination: Coordination,
     portable: bool,
+    mmap_weights: bool,
 }
 impl Environment {
     pub fn is_portable(&self) -> bool {
@@ -43,6 +45,7 @@ impl Environment {
             work_parent: native::BASE.into(),
             coordination: Coordination::legacy(),
             portable: false,
+            mmap_weights: false,
         }
     }
     pub fn portable(work_parent: PathBuf, coordination: Coordination) -> Result<Self, String> {
@@ -51,10 +54,25 @@ impl Environment {
             work_parent,
             coordination,
             portable: true,
+            mmap_weights: false,
         })
+    }
+    /// Select how the pinned weights are read; this grants no permissions.
+    pub fn with_mmap_weights(mut self) -> Self {
+        self.mmap_weights = true;
+        self
+    }
+    pub fn maps_weights(&self) -> bool {
+        self.mmap_weights
     }
     pub fn lease(&self) -> Result<ModelLease, String> {
         self.coordination.acquire()
+    }
+    pub fn reviewed_image_job(&self, job: Uuid) -> Result<bool, String> {
+        if !self.portable {
+            return Ok(false);
+        }
+        self.coordination.has_image_review(&self.work_parent, job)
     }
     pub fn require_new(&self, path: &Path) -> Result<(), String> {
         if self.portable {
@@ -107,6 +125,7 @@ impl Permission for Denied {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Blocked,
+    MemoryBudget,
     Cancelled,
     Failed,
     Uncertain,
@@ -494,6 +513,17 @@ pub async fn generate_with(
     stage: watch::Sender<ImageStage>,
     environment: Environment,
 ) -> Result<Vec<u8>, Failure> {
+    generate_job(files, request, permission, cancel, stage, environment, None).await
+}
+pub async fn generate_job(
+    files: RuntimeFiles,
+    request: ImageRequest,
+    permission: Arc<dyn Permission>,
+    cancel: watch::Receiver<bool>,
+    stage: watch::Sender<ImageStage>,
+    environment: Environment,
+    job: Option<Uuid>,
+) -> Result<Vec<u8>, Failure> {
     request.validate().map_err(|_| Failure::Failed)?;
     if request.width != 512 || request.height != 512 {
         return Err(Failure::Failed);
@@ -511,9 +541,10 @@ pub async fn generate_with(
     };
     control.check()?;
     stage.send_replace(ImageStage::Preparing);
-    let root = environment
-        .work_parent
-        .join(format!("seiya-web-image-{}", uuid::Uuid::new_v4()));
+    let root = environment.work_parent.join(format!(
+        "seiya-web-image-{}",
+        job.unwrap_or_else(Uuid::new_v4)
+    ));
     environment
         .require_new(&root)
         .map_err(|_| Failure::Blocked)?;
@@ -534,6 +565,14 @@ pub async fn generate_with(
         intent: None,
     };
     let mut report = json!({"mode":"controlled-web-image-job","width":request.width,"height":request.height,"seed":request.seed,"prompt_bytes":request.prompt.len(),"model_inference_requested":false,"memory_stop_enabled":true,"samples":[],"error":null,"block_reason":null});
+    report["weight_loading"] = json!(if environment.maps_weights() {
+        "mmap"
+    } else {
+        "default"
+    });
+    if let Some(id) = job {
+        report["job_id"] = json!(id.to_string());
+    }
     report["limits"] = json!({"swap_growth_mib":budget.max_swap_growth_mib,"deadline_seconds":budget.deadline_seconds,"warning_allowed":false,"critical_stop":true});
     let mut result=async{
         check_before_spawn(&control, &mut report)?;
@@ -545,17 +584,32 @@ pub async fn generate_with(
         for name in ["home","tmp"]{fs::create_dir(root.join(name)).map_err(|_|Failure::Failed)?;}
         let profile=root.join("image.sb");fs::write(&profile,native::child_profile(&prepared.files.assets).map_err(|_|Failure::Failed)?).map_err(|_|Failure::Failed)?;
         let output=root.join("image.png");let log_path=root.join("runtime.log");let log=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&log_path).map_err(|_|Failure::Failed)?;
-        let mut command=Command::new("/usr/bin/sandbox-exec");command.arg("-f").arg(profile).args(runner::argv_for(&prepared.files.binary,&prepared.files.assets,&output,&request))
+        let args = runner::job_argv(&prepared.files.binary, &prepared.files.assets, &output, &request, environment.maps_weights());
+        let mut command=Command::new("/usr/bin/sandbox-exec");command.arg("-f").arg(profile).args(args)
             .env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env("LC_ALL","C").env("HOME",root.join("home")).env("TMPDIR",root.join("tmp")).current_dir(&root).stdin(Stdio::null()).stdout(log.try_clone().map_err(|_|Failure::Failed)?).stderr(log);
         check_before_spawn(&control, &mut report)?;
-        guard.intent=Some(guard.lease.as_ref().ok_or(Failure::Uncertain)?.begin_native("image")
+        let lease = guard.lease.as_ref().ok_or(Failure::Uncertain)?;
+        guard.intent=Some(job.map_or_else(|| lease.begin_native("image"), |id| lease.begin_image_job(id))
             .map_err(|_| blocked_at(&mut report, BlockReason::NativeIntentUnavailable))?);
         report["model_inference_requested"]=json!(true);guard.spawn_uncertain=true;guard.child=Some(OwnedChild::spawn(&mut command).map_err(|_|Failure::Uncertain)?);guard.spawn_uncertain=false;stage.send_replace(ImageStage::Running);
         let mut cancel=cancel.clone();
         loop{
-            control.check()?;let c=guard.child.as_mut().ok_or(Failure::Uncertain)?;c.refresh().map_err(|_|Failure::Uncertain)?;
+            control.check()?;
+            let c=guard.child.as_mut().ok_or(Failure::Uncertain)?;
+            // A disappearing root is a failed generation, not necessarily
+            // uncertain cleanup. Guard::finish still has to prove closure.
+            c.refresh().map_err(|e| if e == ProbeError::RootExited { Failure::Failed } else { Failure::Uncertain })?;
             let memory=native::memory();report["samples"].as_array_mut().ok_or(Failure::Failed)?.push(memory.clone());
-            if !control.memory_allowed(&memory,prepared.baseline)||native::disk_free(&root).map_err(|_|Failure::Failed)?<2*1024u64.pow(3)||fs::metadata(&log_path).map_err(|_|Failure::Failed)?.len()>4*1024*1024{return Err(Failure::Blocked);}
+            if !control.memory_allowed(&memory,prepared.baseline) {
+                blocked_at(&mut report, BlockReason::MemoryBudget);
+                return Err(Failure::MemoryBudget);
+            }
+            if native::disk_free(&root).map_err(|_|Failure::Failed)?<2*1024u64.pow(3) {
+                return Err(blocked_at(&mut report, BlockReason::DiskMargin));
+            }
+            if fs::metadata(&log_path).map_err(|_|Failure::Failed)?.len()>4*1024*1024 {
+                return Err(Failure::Blocked);
+            }
             if let Some(status)=c.status(){if !status.success(){return Err(Failure::Failed);}break;}
             tokio::select!{_=cancel.changed()=>return Err(Failure::Cancelled),_=tokio::time::sleep(Duration::from_millis(250))=>{}}
         }

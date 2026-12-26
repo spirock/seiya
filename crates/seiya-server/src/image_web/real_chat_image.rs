@@ -2,6 +2,7 @@
 use super::*;
 use axum::{body::Body, http::Request, Router};
 use http_body_util::BodyExt;
+use std::os::unix::fs::DirBuilderExt;
 use tower::ServiceExt;
 
 async fn http(
@@ -48,10 +49,104 @@ async fn json_http(app: &Router, path: &str, cookie: &str, frame: Value) -> Resu
     }
     Ok(data)
 }
+
+#[tokio::test]
+#[ignore = "reads a local approved desktop profile and stages real chat metadata; no inference"]
+async fn desktop_chat_starts_without_image_weights() {
+    let profile = std::env::var_os("SEIYA_SS4_PROFILE").expect("SEIYA_SS4_PROFILE");
+    let mut config = crate::desktop_config::load_file(Path::new(&profile)).unwrap();
+    let coordination_home = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .canonicalize()
+        .unwrap();
+    let coordination =
+        Coordination::portable(&coordination_home, &config.coordination_dir).unwrap();
+    let sandbox = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("seiya-startup-only-{}", uuid::Uuid::new_v4()));
+    fs::DirBuilder::new().mode(0o700).create(&sandbox).unwrap();
+    config.data_dir = sandbox.join("data");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&config.data_dir)
+        .unwrap();
+    let empty_assets = sandbox.join("empty-assets");
+    fs::create_dir(&empty_assets).unwrap();
+    config
+        .images
+        .as_mut()
+        .expect("profile with images")
+        .assets_dir = empty_assets;
+    assert!(config.features.images);
+    let root = config.data_dir.join("startup");
+    let environment = Environment::portable(config.data_dir.clone(), coordination).unwrap();
+    let address = "127.0.0.1:8015".parse().unwrap();
+    let lan = LanConfig {
+        history: config.data_dir.clone(),
+        address,
+        prefix: 32,
+        certificate: PathBuf::new(),
+        private_key: PathBuf::new(),
+    };
+    let (ready, link) = tokio::sync::oneshot::channel();
+    let (mount, mounted) = tokio::sync::oneshot::channel();
+    let (stop, rx) = watch::channel(false);
+    let task_root = root.clone();
+    let task = tokio::spawn(async move {
+        run_mode(
+            &task_root,
+            lan,
+            false,
+            true,
+            Some(PortableEnvironment {
+                environment,
+                config,
+            }),
+            Some(DesktopControl {
+                ready,
+                stop: rx,
+                mount: Some(mount),
+                setup_home: Some(format!("http://{address}/app/{}/", "a".repeat(32))),
+            }),
+        )
+        .await
+    });
+    let startup = tokio::time::timeout(Duration::from_secs(30), async {
+        let (app, ready) = (mounted.await.ok()?, link.await.ok()?);
+        let bootstrap = reqwest::Url::parse(&ready.bootstrap).ok()?;
+        let response = http(&app, bootstrap.path(), "", None).await.ok()?;
+        if response.status() != 303 {
+            return None;
+        }
+        let cookie = response
+            .headers()
+            .get("set-cookie")?
+            .to_str()
+            .ok()?
+            .split(';')
+            .next()?;
+        let home = reqwest::Url::parse(&ready.home).ok()?;
+        let page = http(&app, home.path(), cookie, None).await.ok()?;
+        Some(page.status())
+    })
+    .await;
+    stop.send_replace(true);
+    let result = task.await.unwrap();
+    let evidence = fs::read(root.join("startup-evidence.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    fs::remove_dir_all(&sandbox).unwrap();
+    result.unwrap();
+    assert_eq!(startup.unwrap().unwrap(), 200);
+    let evidence = evidence.unwrap();
+    assert_eq!(evidence["automatic_chat_probe"], false);
+    assert_eq!(evidence["image_inference_requested"], false);
+}
 async fn exercise(
     app: Router,
     ready: crate::launcher::Ready,
     root: &Path,
+    direct: bool,
 ) -> Result<Value, String> {
     let bootstrap = reqwest::Url::parse(&ready.bootstrap).map_err(|_| "bootstrap_url")?;
     let response = http(&app, bootstrap.path(), "", None).await?;
@@ -80,18 +175,29 @@ async fn exercise(
     .await?;
     let session = opened["session"].as_str().ok_or("image_session")?;
     let id = uuid::Uuid::new_v4().to_string();
-    // Exactly one chat dispatch. No forced tool call, model retry or manual submit.
-    let registered = json_http(
+    let (registered, reference) = if direct {
+        (
+            json_http(&app, &endpoint, &cookie,
+                json!({"operation":"submit","session":session,"request_id":id,
+                    "request":{"prompt":"A blue cube on a plain white background","width":512,"height":512,"seed":42}})).await?,
+            None,
+        )
+    } else {
+        // Exactly one chat dispatch. No forced tool call or model retry.
+        let response = json_http(
         &app,
         &format!("{prefix}/api/chat"),
         &cookie,
         json!({"model":"pegassus","messages":[{"role":"user","content":"Genera una imagen de un cubo azul sobre fondo blanco con image_generate."}],"image_session":session,"image_request_id":id}),
     )
-    .await?;
-    let job = registered["image_job"]["job_id"]
+        .await?;
+        (response, Some("image_job"))
+    };
+    let registered = reference.map_or(&registered, |key| &registered[key]);
+    let job = registered["job_id"]
         .as_str()
         .ok_or("brain_did_not_register_image")?;
-    if registered["image_job"]["request_id"] != id {
+    if registered["request_id"] != id {
         return Err("image_reference_mismatch".into());
     }
     let deadline = Instant::now() + Duration::from_secs(630);
@@ -151,7 +257,7 @@ async fn exercise(
     file.write_all(&bytes).map_err(|_| "png_evidence_write")?;
     file.sync_all().map_err(|_| "png_evidence_sync")?;
     Ok(
-        json!({"mode":"real-single-chat-image","chat_dispatches":1,"manual_image_submissions":0,"observed_phases":phases,"png":decoded,"browser_gui_validated":false,"physical_memory_release_measured":false}),
+        json!({"mode":if direct {"real-direct-image"} else {"real-single-chat-image"},"chat_dispatches":usize::from(!direct),"manual_image_submissions":usize::from(direct),"observed_phases":phases,"png":decoded,"browser_gui_validated":false,"physical_memory_release_measured":false}),
     )
 }
 
@@ -162,6 +268,30 @@ async fn real_chat_image_once() {
         std::env::var("SEIYA_REAL_IMAGE_APPROVAL").ok().as_deref(),
         Some("one-real-chat-image-512-no-downloads")
     );
+    real_image_once(false, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicit operator consent, isolated history and exclusive native preflight"]
+async fn real_direct_image_once() {
+    assert_eq!(
+        std::env::var("SEIYA_REAL_IMAGE_APPROVAL").ok().as_deref(),
+        Some("one-real-direct-image-512-no-downloads")
+    );
+    real_image_once(true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "one authorized mmap image comparison; reuses installed weights"]
+async fn real_direct_image_mmap_once() {
+    assert_eq!(
+        std::env::var("SEIYA_REAL_IMAGE_APPROVAL").ok().as_deref(),
+        Some("one-real-direct-image-mmap-512-no-downloads")
+    );
+    real_image_once(true, true).await;
+}
+
+async fn real_image_once(direct: bool, experimental_mmap: bool) {
     let path = PathBuf::from(
         std::env::var_os("SEIYA_REAL_IMAGE_CONFIG").expect("explicit private profile required"),
     );
@@ -183,15 +313,19 @@ async fn real_chat_image_once() {
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let (mount_tx, mount_rx) = tokio::sync::oneshot::channel();
     let host = tokio::spawn(async move {
-        desktop(
+        desktop_with_weight_loading(
             &profile,
             false,
             DesktopControl {
                 ready: ready_tx,
                 stop: rx,
                 mount: Some(mount_tx),
-                setup_home: Some("http://127.0.0.1:8015/".into()),
+                setup_home: Some(format!(
+                    "http://127.0.0.1:8015/app/{}/",
+                    uuid::Uuid::new_v4().simple()
+                )),
             },
+            experimental_mmap,
         )
         .await
     });
@@ -205,6 +339,7 @@ async fn real_chat_image_once() {
             app.map_err(|_| "host_mount_unavailable")?,
             ready.map_err(|_| "host_not_ready")?,
             &root,
+            direct,
         )
         .await
     }

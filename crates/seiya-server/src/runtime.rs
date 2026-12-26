@@ -109,6 +109,8 @@ pub enum TransportError {
     NotConnected,
     Timeout,
     Unavailable,
+    /// Critical host pressure stopped the turn and owned cleanup was confirmed.
+    CriticalMemoryStop,
     HttpFailure,
     InvalidJson,
     ResponseTooLarge,
@@ -122,6 +124,8 @@ impl TransportError {
             }
             Self::Timeout => "local model endpoint failed: TimeoutError",
             Self::Unavailable | Self::NotConnected => "local model endpoint failed: URLError",
+            Self::CriticalMemoryStop =>
+                "Seiya detuvo la respuesta porque macOS detectó presión crítica de memoria. El motor se cerró correctamente. Cierra aplicaciones que usen mucha memoria y vuelve a abrir Seiya cuando la presión sea normal. Tu pregunta no se reenviará automáticamente.",
             Self::HttpFailure => "local model endpoint failed: HTTPError",
             Self::InvalidJson => "local model endpoint failed: ValueError",
             Self::ResponseTooLarge => "model response too large",

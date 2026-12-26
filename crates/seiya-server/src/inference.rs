@@ -587,6 +587,13 @@ impl InferenceAdapter {
                     lease.confirm_not_dispatched();
                     return Err(not_connected());
                 }
+                Err(TransportError::CriticalMemoryStop) => {
+                    // Report the confirmed cause without reopening admission.
+                    return Err(ApiError::unavailable(
+                        "chat_critical_memory_stop",
+                        TransportError::CriticalMemoryStop.message(),
+                    ));
+                }
                 Err(error) => {
                     let mut failure = ApiError::backend(error.message());
                     if lease.runtime_status {

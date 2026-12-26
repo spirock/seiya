@@ -494,3 +494,22 @@ async fn transport_errors_are_redacted_and_block_reentry() {
         assert_eq!(runtime.calls.lock().unwrap().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn critical_memory_stop_explains_the_failure_without_replaying() {
+    let runtime = Arc::new(Scripted::default());
+    runtime
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(Err(TransportError::CriticalMemoryStop));
+    let adapter = InferenceAdapter::new(config(), runtime.clone()).unwrap();
+    let request = validation()["base_request"].clone();
+    let error = adapter.complete(request.clone()).await.unwrap_err();
+    assert_eq!(error.status.as_u16(), 503);
+    assert_eq!(error.code, Some("chat_critical_memory_stop"));
+    assert!(error.message.contains("presión crítica de memoria"));
+    assert!(adapter.requires_recovery());
+    assert!(adapter.complete(request).await.is_err());
+    assert_eq!(runtime.calls.lock().unwrap().len(), 1);
+}

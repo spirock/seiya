@@ -15,7 +15,7 @@ class Element{
 }
 const tick=async()=>{await new Promise(r=>setImmediate(r));await new Promise(r=>setImmediate(r));};
 const home='http://127.0.0.1:8015/app/'+ 'b'.repeat(32)+'/';
-function browser({base=home,diagnostics=true}={}){
+ function browser({base=home,diagnostics=true,textTools=false}={}){
  const port=base?.startsWith('http://127.0.0.1:8016/app/')?'8016':'8015';
  const elements={},get=id=>elements[id]??=new Element(),aside=get('aside'),scroll=get('scroll'),calls=[],timers=[],navigations=[];
  scroll.scrollTop=89;scroll.append(get('welcome'),get('history'),get('jobsPanel'),get('imagesPanel'));
@@ -50,7 +50,7 @@ function browser({base=home,diagnostics=true}={}){
   .replace("  el('form').addEventListener('submit', e => e.preventDefault());",'')
   .replace("  el('runtimeStatus').textContent = 'Configura Seiya antes de conversar.';",'')
   .replace("      el('runtimeStatus').textContent = 'Seiya: ' + v.phase;",'');
- vm.runInContext(`const seiyaModelsHome=${JSON.stringify(base)};let seiyaModelsInitialized=false;function seiyaInitializeModels(){if(seiyaModelsInitialized)return;if(!seiyaModelsBase)throw Error('no models');seiyaModelsInitialized=true;\n${setup}\n${fs.readFileSync(SRC+'desktop_setup_feedback.js','utf8')}\n}\n${fs.readFileSync(SRC+'settings_menu_ui.js','utf8')}`,context);
+  vm.runInContext(`const seiyaModelsHome=${JSON.stringify(base)};const seiyaTextToolsEnabled=${textTools};let seiyaModelsInitialized=false;function seiyaInitializeModels(){if(seiyaModelsInitialized)return;if(!seiyaModelsBase)throw Error('no models');seiyaModelsInitialized=true;\n${setup}\n${fs.readFileSync(SRC+'desktop_setup_feedback.js','utf8')}\n}\n${fs.readFileSync(SRC+'settings_menu_ui.js','utf8')}`,context);
  return{context,get,calls,timers,navigations,run:s=>vm.runInContext(s,context)};
 }
 (async()=>{
@@ -60,10 +60,10 @@ function browser({base=home,diagnostics=true}={}){
  b.run("seiyaDiagnosticsInputs.get('chat_warning_ms').value='3000';seiyaDiagnosticsInputs.get('chat_warning_ms').oninput()");
  b.run("seiyaSettingsOptions.get('models').onclick()");await tick();assert.equal(b.run('seiyaSettingsView'),'models');assert.equal(b.run('seiyaGeneralSettings.hidden'),true);assert.equal(b.get('setup').parentNode,b.get('scroll'));assert.equal(b.get('setup').style.position,'static');assert.equal(b.get('setupBrain').value,'gemma4:e2b-mlx');assert.equal(b.get('prompt').disabled,undefined);assert.equal(b.timers.length,1);assert.equal(b.navigations.length,0);
  const modelCalls=b.calls.length;b.get('setupBrain').value='edited role, not submitted';b.run("seiyaSettingsOptions.get('general').onclick();seiyaSettingsOptions.get('models').onclick()");await tick();assert.equal(b.calls.length,modelCalls);assert.equal(b.get('setupBrain').value,'edited role, not submitted');assert.equal(b.run("seiyaDiagnosticsInputs.get('chat_warning_ms').value"),'3000');assert.equal(b.run('seiyaDiagnosticsDirty'),true);
- b.run('seiyaSettingsBack.onclick()');assert.equal(b.get('composer').hidden,false);assert.equal(b.get('history').textContent,'Existing conversation');assert.equal(b.get('prompt').value,'Draft while navigating');assert.equal(b.get('scroll').scrollTop,89);
+  b.run('seiyaSettingsRoot.onclick()');assert.equal(b.get('composer').hidden,false);assert.equal(b.get('history').textContent,'Existing conversation');assert.equal(b.get('prompt').value,'Draft while navigating');assert.equal(b.get('scroll').scrollTop,89);
  const shortcut=await b.get('seiyaModelsSettingsLink').fire('click');assert.equal(shortcut.prevented,true);assert.equal(b.run('seiyaSettingsView'),'models');assert.equal(b.navigations.length,0);
  b.run('seiyaSetupSaved()');assert.equal(b.run('seiyaSettingsView'),'chat');assert.match(b.get('status').textContent,/guardada sin iniciar/);b.run("seiyaOpenSettings('models')");
- b.run("seiyaShowDiagnostics({version:1,revision:1,limits:Object.fromEntries([...seiyaDiagnosticsInputs].map(([k,v])=>[k,Number(v.value)])),observation:{pressure:'normal'},no_inference_profile:true})");assert.equal(b.run('seiyaGeneralSettings.hidden'),true);assert.equal(b.run('seiyaSettingsView'),'models');b.run('seiyaSettingsBack.onclick()');
+  b.run("seiyaShowDiagnostics({version:1,revision:1,limits:Object.fromEntries([...seiyaDiagnosticsInputs].map(([k,v])=>[k,Number(v.value)])),observation:{pressure:'normal'},no_inference_profile:true})");assert.equal(b.run('seiyaGeneralSettings.hidden'),true);assert.equal(b.run('seiyaSettingsView'),'models');b.run('seiyaSettingsRoot.onclick()');
  b.context.busy=true;b.run("seiyaSettingsOptions.get('general').onclick()");assert.equal(b.run('seiyaSettingsView'),'chat');b.context.busy=false;
  b.run("seiyaSettingsOptions.get('general').onclick()");await b.run("seiyaSettingsMenu.fire('keydown',{key:'Escape'})");assert.equal(b.run('seiyaSettingsView'),'chat');assert.equal(b.run('seiyaSettingsRoot.attrs[\"aria-expanded\"]'),'false');
  b.run("seiyaSettingsOptions.get('models').onclick();openChat('another-chat')");assert.equal(b.context.lastChat,'another-chat');assert.equal(b.run('seiyaSettingsView'),'chat');assert.equal(b.get('prompt').value,'Draft while navigating');assert.equal(b.navigations.length,0);
@@ -72,6 +72,12 @@ function browser({base=home,diagnostics=true}={}){
   assert.equal(b.run('seiyaSettingsView'),'models');assert.ok(b.calls.some(c=>c.target.startsWith('http://127.0.0.1:8016/app/')));
  for(const invalid of ['https://external.invalid/','http://127.0.0.1:9999/app/'+ 'b'.repeat(32)+'/',home+'?key=secret','http://127.0.0.1:8015/session/'+ 'a'.repeat(64)]){b=browser({base:invalid});await tick();assert.equal(b.run('seiyaSettingsOptions.get("models").disabled'),true);b.run("seiyaOpenSettings('models')");assert.equal(b.run('seiyaSettingsView'),'chat');assert.equal(b.timers.length,0);assert.ok(b.calls.every(c=>c.target==='/api/diagnostics/v1'));}
  b=browser({base:null,diagnostics:false});b.run("seiyaSettingsRoot.onclick();seiyaSettingsOptions.get('general').onclick()");assert.match(b.run('seiyaGeneralSettings.textContent'),/no está disponible/);assert.equal(b.calls.length,0);
- b.run('seiyaSettingsBack.onclick()');b.get('composer').hidden=true;b.run("seiyaSettingsOptions.get('general').onclick();seiyaSettingsBack.onclick()");assert.equal(b.get('composer').hidden,true);
+  b.run('seiyaSettingsRoot.onclick()');b.get('composer').hidden=true;b.run("seiyaSettingsOptions.get('general').onclick();seiyaSettingsRoot.onclick()");assert.equal(b.get('composer').hidden,true);
+  const textLink=b=>b.run("seiyaSettingsMenu.children.find(node=>node.textContent==='Archivos de texto')");
+  assert.equal(textLink(browser()),undefined);
+  assert.equal(textLink(browser({base:home.replace(':8015/',':8016/'),textTools:true})),undefined);
+  assert.equal(textLink(browser({base:'https://external.invalid/',textTools:true})),undefined);
+  b=browser({textTools:true,diagnostics:false});
+  const link=textLink(b);assert.equal(link.href,home+'tools/text');assert.equal(link.target,'_blank');assert.equal(link.rel,'noopener noreferrer');assert.equal(b.calls.length,0);
  console.log('Settings submenu: in-chat model/general views, lazy static setup, authenticated base, draft/history/dirty preservation, keyboard/busy guards and zero start/save/replay OK (mocks)');
 })().catch(e=>{console.error(e);process.exitCode=1;});
